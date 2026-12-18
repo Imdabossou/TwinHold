@@ -279,6 +279,10 @@ impl Dirs {
     pub fn sync_state(&self, id: &str) -> PathBuf {
         self.state.join("sync").join(format!("{id}.json"))
     }
+    /// Which two folders this profile last ran on successfully.
+    pub fn ran(&self, id: &str) -> PathBuf {
+        self.state.join("ran").join(id)
+    }
     pub fn logs(&self, id: &str) -> PathBuf {
         self.state.join("logs").join(id)
     }
@@ -325,8 +329,13 @@ impl Dirs {
         if p.id.is_empty() {
             p.id = self.new_id(&p.name);
         }
-        for loc in [&mut p.left, &mut p.right] {
-            loc.mount = loc.local().and_then(|path| mount_of(&path));
+        let old = std::fs::read(self.profile_path(&p.id)).ok().and_then(|b| serde_json::from_slice::<Profile>(&b).ok());
+        let (old_left, old_right) = old.map(|o| (o.left, o.right)).unwrap_or_default();
+        for (loc, old) in [(&mut p.left, old_left), (&mut p.right, old_right)] {
+            let now = loc.local().and_then(|path| mount_of(&path));
+            // Saving while the drive is unplugged mustn't forget which drive it was.
+            let unplugged = loc.path == old.path && old.mount.as_ref().is_some_and(|m| now.as_ref().is_none_or(|n| !n.starts_with(m)));
+            loc.mount = if unplugged { old.mount } else { now };
         }
         write_private(&self.profile_path(&p.id), &serde_json::to_vec_pretty(p)?)
     }
@@ -335,6 +344,7 @@ impl Dirs {
         std::fs::remove_file(self.profile_path(id))?;
         let _ = std::fs::remove_file(self.secret_path(id));
         let _ = std::fs::remove_file(self.sync_state(id));
+        let _ = std::fs::remove_file(self.ran(id));
         let _ = std::fs::remove_dir_all(self.logs(id));
         Ok(())
     }
@@ -455,6 +465,23 @@ mod tests {
         assert_eq!(all.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["my-docs", "my-docs-2"]);
         assert!(d.find("my docs!").is_err(), "ambiguous");
         assert!(d.find("my-docs-2").is_ok());
+    }
+
+    #[test]
+    fn saving_with_the_drive_unplugged_keeps_its_mount_point() {
+        let t = tempfile::tempdir().unwrap();
+        let d = Dirs { config: t.path().join("c"), state: t.path().join("s") };
+        let loc = |p: &str| Location { path: p.into(), mount: None };
+        let mut p = Profile { name: "x".into(), left: loc("/a"), right: loc("/not-mounted/b"), ..Default::default() };
+        d.save(&mut p).unwrap();
+        p.right.mount = Some("/not-mounted".into());
+        write_private(&d.profile_path(&p.id), &serde_json::to_vec(&p).unwrap()).unwrap();
+        p.right.mount = None;
+        d.save(&mut p).unwrap();
+        assert_eq!(p.right.mount, Some("/not-mounted".into()));
+        p.right.path = "/elsewhere".into();
+        d.save(&mut p).unwrap();
+        assert_eq!(p.right.mount, None);
     }
 
     #[test]

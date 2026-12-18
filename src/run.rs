@@ -125,6 +125,10 @@ fn right_key(p: &Profile) -> String {
     if p.encrypt { format!("encrypted {}", p.right.path) } else { p.right.path.clone() }
 }
 
+fn ran_key(p: &Profile) -> String {
+    format!("{}\n{}", p.left.path, right_key(p))
+}
+
 fn load_state(dirs: &Dirs, p: &Profile) -> Result<State> {
     let path = dirs.sync_state(&p.id);
     let saved: Saved = match std::fs::read(&path) {
@@ -154,7 +158,7 @@ pub fn prepare(dirs: &Dirs, p: &Profile, restore: bool, pr: &Progress) -> Result
     if from.missing {
         bail!("{} doesn't exist.", if restore { &p.right.path } else { &p.left.path });
     }
-    let ran_before = !state.is_empty() || last_report(dirs, &p.id).is_some_and(|r| r.status != Status::Failed);
+    let ran_before = std::fs::read_to_string(dirs.ran(&p.id)).is_ok_and(|s| s == ran_key(p));
     if to.missing && ran_before && !restore {
         bail!("{} has gone since the last run. If that was on purpose, create the folder again and then run this.", dest.path);
     }
@@ -403,6 +407,11 @@ fn execute(dirs: &Dirs, pre: Prepared, opt: Options, pr: &Progress, report: &mut
     {
         bail!("Nothing was changed. {why} Preview the profile, and run it from there if this is right.");
     }
+    for (scan, store) in [(&pre.left, &pre.stores.left), (&pre.right, &pre.stores.right)] {
+        for path in &scan.stale {
+            let _ = store.remove_file(path);
+        }
+    }
     check_space(&pre)?;
     for (scan, side) in [(&pre.left, Side::Left), (&pre.right, Side::Right)] {
         if scan.missing {
@@ -462,6 +471,8 @@ fn execute(dirs: &Dirs, pre: Prepared, opt: Options, pr: &Progress, report: &mut
         let saved = Saved { left: p.left.path.clone(), right: right_key(p), files: state };
         write_private(&dirs.sync_state(&p.id), &serde_json::to_vec(&saved)?)?;
     }
+    // Not taken from the last report, or a run that failed for a missing folder would forget it.
+    write_private(&dirs.ran(&p.id), ran_key(p).as_bytes())?;
     (report.copied, report.bytes, report.deleted, report.actions) = (done.copied, done.bytes, done.deleted, done.actions);
     report.errors.extend(done.errors);
     if p.versions && !pr.meter.cancel.load(Ordering::Relaxed) {
@@ -550,7 +561,7 @@ impl Job<'_> {
             Action::Copy(to) => {
                 let entry = i.on(to.other()).context("has nothing to copy")?;
                 if entry.is_dir() {
-                    self.pre.stores.side(to).mkdir(&i.path)?;
+                    self.pre.stores.side(to).mkdir(&i.path, entry.mode != 0)?;
                 } else {
                     let replacing = i.on(to).is_some();
                     self.copy(to, &i.path, &i.path, entry, replacing)?;
@@ -607,7 +618,7 @@ impl Job<'_> {
         let (from, store) = (self.pre.stores.side(to.other()), self.pre.stores.side(to));
         let keep = version_path(&self.stamp, dest);
         let mut moved = false;
-        let result = store::copy((from, path), (store, dest), entry, self.pre.profile.verify, &self.pr.meter, &mut || {
+        let result = store::copy((from, path), (store, dest), entry, self.pre.profile.verify, &self.pr.meter, replacing, &mut || {
             if replacing && self.pre.profile.versions {
                 store.rename(dest, &keep).context("couldn't be moved to the old versions")?;
                 moved = true;
@@ -627,7 +638,8 @@ impl Job<'_> {
         if self.pre.profile.versions { store.rename(path, &version_path(&self.stamp, path)) } else { store.remove_file(path) }
     }
 
-    /// Folder permissions go on last, so a read-only folder can still be filled.
+    /// Folder permissions go on last. The owner can always write, or files added to a folder that
+    /// was read-only for a while could never be copied.
     fn dir_mode(&self, i: &Item) {
         use std::os::unix::fs::PermissionsExt;
         if let Action::Copy(to) = i.action
@@ -635,7 +647,7 @@ impl Job<'_> {
             && let Some(e) = i.on(to.other())
             && e.mode != 0
         {
-            let _ = std::fs::set_permissions(root.join(&i.path), std::fs::Permissions::from_mode(e.mode & 0o777));
+            let _ = std::fs::set_permissions(root.join(&i.path), std::fs::Permissions::from_mode(e.mode & 0o777 | 0o700));
         }
     }
 }
@@ -702,7 +714,7 @@ pub fn restore_version(dirs: &Dirs, p: &Profile, v: &Version) -> Result<()> {
     let keep = version_path(&Local::now().format(STAMP).to_string(), &v.path);
     let mut moved = false;
     let source = version_path(&v.stamp, &v.path);
-    let result = store::copy((from, &source), (store, &v.path), &v.entry, true, &Meter::default(), &mut || {
+    let result = store::copy((from, &source), (store, &v.path), &v.entry, true, &Meter::default(), now.is_some(), &mut || {
         if now.is_some() {
             store.rename(&v.path, &keep)?;
             moved = true;
@@ -764,6 +776,11 @@ fn log_files(dirs: &Dirs, id: &str) -> Vec<std::path::PathBuf> {
         .collect();
     f.sort();
     f
+}
+
+/// Changes whenever a profile has a new report, without reading any.
+pub fn newest_log(dirs: &Dirs, id: &str) -> Option<std::path::PathBuf> {
+    log_files(dirs, id).pop()
 }
 
 /// Past runs, newest first.

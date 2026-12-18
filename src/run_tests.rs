@@ -71,7 +71,7 @@ fn backup_copies_everything_then_settles() {
     assert_eq!(e.ok().copied, 3);
     assert_eq!(e.tree("l"), e.tree("r"));
     assert_eq!(fs::metadata(e.at("r/a/b/file.txt")).unwrap().permissions().mode() & 0o777, 0o750);
-    assert_eq!(fs::metadata(e.at("r/a/b")).unwrap().permissions().mode() & 0o777, 0o555);
+    assert_eq!(fs::metadata(e.at("r/a/b")).unwrap().permissions().mode() & 0o777, 0o755, "always writable by the owner");
     assert_eq!(fs::read_link(e.at("r/link")).unwrap(), PathBuf::from("a/b/file.txt"));
     let again = e.ok();
     assert_eq!((again.copied, again.deleted), (0, 0));
@@ -201,9 +201,31 @@ fn vanished_destination_is_not_recreated() {
     e.put("l/a", "x");
     e.ok();
     fs::remove_dir_all(e.at("r")).unwrap();
-    assert_eq!(e.run_with(Options::default()).status, Status::Failed);
-    assert!(!e.at("r").exists());
+    for _ in 0..3 {
+        assert_eq!(e.run_with(Options::default()).status, Status::Failed);
+        assert!(!e.at("r").exists());
+    }
     assert!(e.get("l/a").is_some());
+}
+
+#[test]
+fn a_new_destination_is_created_after_changing_the_path() {
+    let mut e = Env::new(Mode::Sync);
+    e.put("l/a", "x");
+    e.ok();
+    e.p.right.path = e.at("r2").display().to_string();
+    e.ok();
+    assert_eq!(e.tree("r2"), ["a"]);
+}
+
+#[test]
+fn recent_temporary_files_are_left_alone() {
+    let e = Env::new(Mode::Mirror);
+    e.put("l/a", "x");
+    e.put("r/.twinhold-tmp-1-1", "another run's work");
+    e.ok();
+    assert!(e.at("r/.twinhold-tmp-1-1").exists());
+    assert_eq!(e.tree("r"), ["a"]);
 }
 
 #[test]

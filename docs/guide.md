@@ -69,4 +69,4 @@ Exit codes: 0 finished, 1 failed or stopped, 2 finished but some files need atte
 
 ## What isn't copied
 
-Owner and group, ACLs, and special files such as sockets. A change to permissions alone doesn't count as a change.
+Owner and group, ACLs, and special files such as sockets. Copied folders always stay writable by you. A change to permissions alone doesn't count as a change.

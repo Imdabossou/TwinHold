@@ -98,6 +98,8 @@ pub struct App {
     last: HashMap<String, Report>,
     /// Profiles running in another process, such as a scheduled run.
     elsewhere: HashSet<String>,
+    /// The newest log of each profile when they were last read.
+    seen_logs: Vec<Option<PathBuf>>,
     selected: Option<String>,
     tab: Tab,
     editor: Option<Editor>,
@@ -130,6 +132,7 @@ impl App {
             profiles: vec![],
             last: HashMap::new(),
             elsewhere: HashSet::new(),
+            seen_logs: vec![],
             tab: Tab::Changes,
             editor: None,
             job: None,
@@ -164,11 +167,19 @@ impl App {
     }
 
     fn refresh_reports(&mut self) {
-        self.last = self.profiles.iter().filter_map(|p| Some((p.id.clone(), run::last_report(&self.dirs, &p.id)?))).collect();
-        self.history = self.selected.as_ref().map(|id| run::reports(&self.dirs, id)).unwrap_or_default();
+        let logs: Vec<_> = self.profiles.iter().map(|p| run::newest_log(&self.dirs, &p.id)).collect();
+        if logs != self.seen_logs {
+            self.read_reports();
+            self.seen_logs = logs;
+        }
         let ours = self.job.as_ref().map(|j| &j.id);
         self.elsewhere = self.profiles.iter().map(|p| &p.id).filter(|id| Some(*id) != ours && run::is_running(&self.dirs, id)).cloned().collect();
         self.refreshed = Instant::now();
+    }
+
+    fn read_reports(&mut self) {
+        self.last = self.profiles.iter().filter_map(|p| Some((p.id.clone(), run::last_report(&self.dirs, &p.id)?))).collect();
+        self.history = self.selected.as_ref().map(|id| run::reports(&self.dirs, id)).unwrap_or_default();
     }
 
     fn current(&self) -> Option<&Profile> {
@@ -194,7 +205,8 @@ impl App {
         self.message = (String::new(), false);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = work(&progress);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&progress)))
+                .unwrap_or_else(|_| Outcome::Versions(Err(anyhow::anyhow!("Something went wrong inside TwinHold. Preview again before running."))));
             *slot.lock().unwrap() = Some(result);
             ctx.request_repaint();
         });
@@ -1193,6 +1205,10 @@ fn set_action(items: &mut [Item], n: usize, action: Action) {
         {
             i.action = Action::Copy(to);
         }
+        // A folder can't be deleted while something in it stays.
+        if !matches!(action, Action::Delete(_)) && matches!(i.action, Action::Delete(_)) && i.is_dir() && path.starts_with(&format!("{}/", i.path)) {
+            i.action = Action::Skip;
+        }
     }
 }
 
@@ -1229,6 +1245,14 @@ mod tests {
     fn item(path: &str, dir: bool) -> Item {
         let e = Entry { kind: if dir { Kind::Dir } else { Kind::File }, size: 1, mtime: 0, mode: 0 };
         Item { path: path.into(), left: Some(e), right: None, action: Action::Copy(Side::Right), planned: Action::Copy(Side::Right), why: "New" }
+    }
+
+    #[test]
+    fn keeping_a_file_keeps_its_folder() {
+        let gone = |path, dir| Item { action: Action::Delete(Side::Left), planned: Action::Delete(Side::Left), ..item(path, dir) };
+        let mut v = vec![gone("a", true), gone("a/x", false), gone("a/y", false)];
+        set_action(&mut v, 1, Action::Skip);
+        assert_eq!(v.iter().map(|i| i.action).collect::<Vec<_>>(), [Action::Skip, Action::Skip, Action::Delete(Side::Left)]);
     }
 
     #[test]

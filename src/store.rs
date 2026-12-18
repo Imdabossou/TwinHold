@@ -70,6 +70,10 @@ pub struct Scan {
     pub warnings: Vec<String>,
     pub missing: bool,
     pub no_mtime: bool,
+    /// Bucket storage can't hold empty folders, so a missing one means nothing.
+    pub no_folders: bool,
+    /// Temporary files from runs that were killed.
+    pub stale: Vec<String>,
 }
 
 impl Scan {
@@ -118,6 +122,7 @@ impl Store {
                 let info = rc.call("operations/fsinfo", json!({ "fs": fs }))?;
                 // rclone reports a precision of about 100 years when there are no dates at all.
                 out.no_mtime = info["Precision"].as_i64().is_none_or(|p| p > 60_000_000_000);
+                out.no_folders = info["Features"]["CanHaveEmptyDirectories"].as_bool() == Some(false);
                 for (path, entry) in match list_remote(rc, fs, "")? {
                     Some(l) => l,
                     None => return Ok(Scan { missing: true, ..out }),
@@ -167,9 +172,10 @@ impl Store {
         }
     }
 
-    pub fn mkdir(&self, path: &str) -> Result<()> {
+    /// A folder with permissions to copy starts private, and gets them once it's filled.
+    pub fn mkdir(&self, path: &str, private: bool) -> Result<()> {
         match self {
-            Store::Local(root) => match fs::create_dir(root.join(path)) {
+            Store::Local(root) => match fs::DirBuilder::new().mode(if private { 0o700 } else { 0o777 }).create(root.join(path)) {
                 Err(e) if e.kind() == ErrorKind::AlreadyExists && root.join(path).is_dir() => Ok(()),
                 r => Ok(r?),
             },
@@ -325,6 +331,13 @@ fn walk(root: &Path, rel: &str, filter: &Filter, links: bool, meter: &Meter, out
         let full = item.path();
         let entry = fs::symlink_metadata(&full).map_err(anyhow::Error::from).and_then(|m| Ok((m.is_dir(), Entry::from_meta(&full, &m)?)));
         match entry {
+            Ok((false, Some(e))) if name.starts_with(TMP_PREFIX) => {
+                // The change time, because a finished copy already has the original's date.
+                let age = fs::symlink_metadata(&full).map_or(0, |m| chrono::Utc::now().timestamp() - m.ctime());
+                if !e.is_dir() && age > 86_400 {
+                    out.stale.push(path);
+                }
+            }
             Ok((dir, _)) if filter.excluded(&path, dir) => {}
             Ok((_, Some(e))) if matches!(e.kind, Kind::Link(_)) && !links => {
                 out.block(&path, "links can't be copied to a remote or encrypted folder")
@@ -347,14 +360,15 @@ fn join(a: &str, b: &str) -> String {
     if a.is_empty() { b.to_owned() } else { format!("{a}/{b}") }
 }
 
-/// Copies `path` between sides. Whatever was at the destination must already be dealt with through
-/// `displace`, which is called once the new copy is safely there if possible.
+/// Copies `path` between sides. `replacing` says whether a file is expected at the destination, and
+/// `displace` moves it away, once the new copy is safely there if possible.
 pub fn copy(
     (from, path): (&Store, &str),
     (to, dest): (&Store, &str),
     entry: &Entry,
     verify: bool,
     meter: &Meter,
+    replacing: bool,
     displace: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
     let rc = match (from, to) {
@@ -364,7 +378,7 @@ pub fn copy(
             let done = (|| {
                 copy_local(&src, &tmp, entry, verify, meter)?;
                 displace()?;
-                Ok(fs::rename(&tmp, &dst)?)
+                if replacing { Ok(fs::rename(&tmp, &dst)?) } else { rename_new(&tmp, &dst) }
             })();
             if done.is_err() {
                 let _ = fs::remove_file(&tmp);
@@ -383,6 +397,23 @@ pub fn copy(
         bail!("has the wrong size after copying");
     }
     Ok(())
+}
+
+/// Renames without ever replacing a file that has turned up in the meantime.
+fn rename_new(from: &Path, to: &Path) -> Result<()> {
+    use rustix::{fs::CWD, io::Errno};
+    match rustix::fs::renameat_with(CWD, from, CWD, to, rustix::fs::RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(Errno::EXIST) => bail!("turned up at the destination while it was being copied, so it was left alone"),
+        // Some filesystems, such as NFS, can't do this in one step.
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+            if fs::symlink_metadata(to).is_ok() {
+                bail!("turned up at the destination while it was being copied, so it was left alone");
+            }
+            Ok(fs::rename(from, to)?)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn tmp_name() -> String {
@@ -461,6 +492,21 @@ pub fn hash_file(path: &Path, meter: &Meter) -> Result<blake3::Hash> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_turns_up_during_a_copy_survives() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (Store::Local(t.path().join("a")), Store::Local(t.path().join("b")));
+        a.create_root().unwrap();
+        b.create_root().unwrap();
+        fs::write(t.path().join("a/x"), "copy").unwrap();
+        let entry = a.stat("x").unwrap().unwrap();
+        // `displace` runs after the data is copied, which is when the other file appears.
+        let mut appear = || Ok(fs::write(t.path().join("b/x"), "precious")?);
+        assert!(copy((&a, "x"), (&b, "x"), &entry, false, &Meter::default(), false, &mut appear).is_err());
+        assert_eq!(fs::read_to_string(t.path().join("b/x")).unwrap(), "precious");
+        assert_eq!(fs::read_dir(t.path().join("b")).unwrap().count(), 1, "no temporary file left");
+    }
 
     #[test]
     fn dates_allow_for_rounding_only() {

@@ -116,6 +116,9 @@ pub fn make(inp: &Input, filter: &Filter) -> Plan {
             continue;
         }
         let (l, r) = (inp.left.entries.get(path), inp.right.entries.get(path));
+        if (inp.left.no_folders || inp.right.no_folders) && l.into_iter().chain(r).all(Entry::is_dir) {
+            continue;
+        }
         // Judged on both sides together, so a file that grew past the limit doesn't look deleted.
         if filter.max_size > 0 && l.into_iter().chain(r).any(|e| e.size > filter.max_size) {
             too_big += 1;
@@ -316,6 +319,13 @@ mod tests {
         assert_eq!(s["dir/kept"], Copy(Right));
         assert_eq!(s["dir/gone"], Delete(Left));
         assert_eq!(s["dir"], Copy(Right), "the folder comes back for the kept file");
+    }
+
+    #[test]
+    fn bucket_storage_never_deletes_empty_folders() {
+        let l = scan(&[("inbox", d()), ("new", d()), ("new/x", f(1, 0))]);
+        let r = Scan { no_folders: true, ..Default::default() };
+        assert_eq!(run(&p(Mode::Sync), &l, &r, &st(&[("inbox", d())])), [("new/x".into(), Copy(Right))].into());
     }
 
     #[test]
