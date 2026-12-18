@@ -41,7 +41,7 @@ Files that get replaced or deleted move to a `.twinhold` folder on the same side
 
 If you turn old versions off, replaced and deleted files are gone for good.
 
-**Check for damage** reads every file at a local destination and reports any whose contents changed while its size and date didn't. The first check only records what's there.
+**Check for damage** reads every file at a destination on a computer and reports any whose contents changed while its size and date didn't. The first check only records what's there.
 
 For archives, the same limits decide how many `.zip` files are kept. Open them with any archive program. Encrypted ones use AES-256, which 7-Zip and Ark can open. The names in them stay readable.
 
@@ -63,6 +63,26 @@ Install `rclone`, then choose **Remotes** and **Add a server or account** beside
 
 - Symbolic links, permissions and extended attributes aren't copied to remotes or encrypted folders.
 - Some remotes don't store file dates. Backup and mirror then only notice changes in size, and sync isn't available.
+
+## Computers with TwinHold Link
+
+TwinHold Link runs on the other computer and gives TwinHold the folders you choose there.
+
+1. Start TwinHold Link on the other computer and choose **Share a folder**. **Read-only** folders can be backed up but not changed.
+2. Choose **Pair a computer** there. It shows its address and a code that works once, for ten minutes.
+3. In TwinHold, choose **Remotes** and **Add a server or account**, then **Computer with TwinHold Link**. Type the address and the code.
+4. The shared folders are now under **Remotes**. Add folders below one if you like, such as `device:laptop/Documents/work`.
+
+**Keep running when this window is closed** also starts it whenever you sign in to that computer. On Linux, `loginctl enable-linger` runs it without anyone signed in.
+
+- Both computers have to reach each other, so they're normally on the same network. Allow TwinHold Link through the firewall if asked (TCP port 21470, and UDP 21470 for finding a device whose address changed). Use a VPN instead of opening the port to the internet.
+- Restoring, old versions, moved files, checking for damage and comparing contents all work. Encryption, compression, snapshots and running on changes don't work for folders on a device.
+- Symbolic links and extended attributes aren't copied. Windows doesn't store Unix permissions.
+- Windows doesn't allow some names that Linux does. Those files are reported and left alone.
+- Files another program keeps locked on Windows are reported, and tried again by the next run.
+- macOS asks before TwinHold Link may read folders such as Documents. The download isn't signed, so the first start needs your permission in the system's privacy and security settings. Windows may ask too.
+
+To stop a computer from connecting, remove it in TwinHold Link. Without a screen, use the command line: `twinhold-link --help`. On Windows that's `twinhold-link-cli`.
 
 ## Mailboxes
 
@@ -104,7 +124,7 @@ fn decide(file) {
 
 ## Other computers
 
-**More > Other computers** lists the profiles on computers that have TwinHold and that `ssh` reaches without asking for a password. You can run them there, or copy the profile you're looking at. Passwords aren't sent along.
+**More > Other computers** is for running TwinHold itself on several computers. It lists the profiles on computers that have TwinHold and that `ssh` reaches without asking for a password. You can run them there, or copy the profile you're looking at. Passwords aren't sent along.
 
 **More > Export profiles** saves all profiles to a file, without passwords. Imported ones don't run by themselves until you turn that on, and may contain commands, so only import files you trust.
 
@@ -117,6 +137,7 @@ twinhold run Documents
 twinhold run --group Home
 twinhold run --all
 twinhold check Documents
+twinhold pair laptop 192.168.1.20 ABCD-EFGH-2345-MNOP
 twinhold export Documents > documents.json
 twinhold import documents.json
 twinhold list --json

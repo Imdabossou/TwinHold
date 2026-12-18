@@ -1,11 +1,11 @@
 # AGENTS.md
 
-Folder backup, mirror, two-way sync and archives for Linux. Rust, egui, rclone for remotes and encryption.
+Folder backup, mirror, two-way sync and archives for Linux. Rust, egui, rclone for remotes and encryption. `link/` is the companion for Windows, macOS and Linux computers that the app reaches over the network.
 
 ## Commands
 
-- Tests: `cargo test --locked`
-- Lint: `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings`
+- Tests: `cargo test --workspace --locked`
+- Lint: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings`
 - Window flags for screenshots: `--theme light|dark --size WxH --profile <id>`
 - More in [BUILDING.md](BUILDING.md)
 
@@ -19,6 +19,9 @@ Folder backup, mirror, two-way sync and archives for Linux. Rust, egui, rclone f
 - Follow the system theme and accent. Fixed colours only for red (delete, error), orange (decide) and green (fine).
 - Keep README.md short. User how-to goes in `docs/guide.md`.
 
+- Neither side of a device connection trusts paths from the other. Everything goes through `wire::parts`, and the device never follows a link.
+- `link/` must build on Windows and macOS: put anything Unix-only behind `cfg`.
+
 ## Traps
 
 - rclone silently hides names it can't decrypt, so a wrong password looks like an empty folder. `Stores::open` checks for this.
@@ -28,4 +31,7 @@ Folder backup, mirror, two-way sync and archives for Linux. Rust, egui, rclone f
 - Automatic runs wait in their own process (`wait` in `main.rs`), not in the watcher.
 - Imported profiles must not start by themselves: the file may be a stranger's.
 - Size limits are judged on both sides together, or a file that grew past the limit would look deleted.
+- A shared folder that isn't there is an error, never "missing", or a mirror would see everything as deleted.
+- After a deliberate error (`Told`) a device connection is used again, so both sides must have read everything up to that point.
+- Windows can't rename a file over an open one, so close handles before replying.
 - Test the window with a throwaway `HOME`, and don't save schedules there: they go to the real systemd user session. `twinhold import` does so too.

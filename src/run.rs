@@ -1,6 +1,6 @@
 //! Scans, plans and carries out runs, and restores old versions.
 
-use crate::filter::{Filter, OWN_DIR, TMP_PREFIX};
+use crate::devices;
 use crate::mailbox::Mail;
 use crate::model::{Dirs, Email, Location, Mode, Profile, mount_of, write_private};
 use crate::plan::{self, Action, Item, Side, State, same_meta, within};
@@ -15,6 +15,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use twinhold_link::files::{Filter, OWN_DIR, TMP_PREFIX};
 
 pub const BUSY: &str = "This profile is already running.";
 const WORKERS: usize = 4;
@@ -51,21 +52,26 @@ impl Stores {
         for loc in [&p.left, &p.right] {
             check_mounted(loc)?;
         }
-        let mail = if p.left.is_mailbox() { Some(Store::Mail(Arc::new(Mail::open(dirs, &p.left.path)?))) } else { None };
-        if !p.remote_engine() {
-            let local = |l: &Location| Ok::<_, anyhow::Error>(Store::Local(l.local().context("This kind of folder can't be used here")?));
-            return Ok(Stores { left: mail.map_or_else(|| local(&p.left), Ok)?, right: local(&p.right)? });
-        }
-        let rc = Arc::new(Rclone::start()?);
-        let open = |l: &Location| match l.local() {
-            Some(path) => Store::Local(path),
-            None => Store::Remote { rc: rc.clone(), fs: json!(l.path.trim()) },
+        let rc = if p.remote_engine() { Some(Arc::new(Rclone::start()?)) } else { None };
+        let open = |l: &Location| -> Result<Store> {
+            if l.is_mailbox() {
+                return Ok(Store::Mail(Arc::new(Mail::open(dirs, &l.path)?)));
+            }
+            if l.is_device() {
+                return Ok(Store::Device(devices::open(dirs, &l.path)?));
+            }
+            match (l.local(), &rc) {
+                (Some(path), _) => Ok(Store::Local(path)),
+                (None, Some(rc)) => Ok(Store::Remote { rc: rc.clone(), fs: json!(l.path.trim()) }),
+                (None, None) => bail!("This kind of folder can't be used here"),
+            }
         };
+        let Some(rc) = &rc else { return Ok(Stores { left: open(&p.left)?, right: open(&p.right)? }) };
         if p.speed_limit > 0 {
             rc.call("core/bwlimit", json!({ "rate": format!("{}B", u64::from(p.speed_limit) * 1000) }))?;
         }
         if p.mode == Mode::Archive {
-            return Ok(Stores { left: open(&p.left), right: open(&p.right) });
+            return Ok(Stores { left: open(&p.left)?, right: open(&p.right)? });
         }
         let right = if p.encrypt {
             let password = dirs.encryption_password(p)?;
@@ -73,12 +79,12 @@ impl Stores {
             let fs = json!({ "type": "crypt", "remote": under, "password": rc.obscure(&password)?, "_root": "" });
             // rclone leaves out names it can't decrypt, so with a wrong password a full backup
             // would look empty and get a second copy mixed in.
-            if !store::is_empty(&rc, &json!(under))? && store::is_empty(&rc, &fs)? {
+            if !store::is_empty(rc, &json!(under))? && store::is_empty(rc, &fs)? {
                 bail!("{} has files in it, but none can be read with this password. Check the password, or choose an empty folder.", p.right.path);
             }
             Store::Remote { fs, rc: rc.clone() }
         } else {
-            open(&p.right)
+            open(&p.right)?
         };
         // Compression goes on the outside, because encrypted data doesn't compress.
         let right = match right {
@@ -86,7 +92,7 @@ impl Stores {
             Store::Local(path) if p.compress => Store::Remote { fs: compressed(&json!(path.display().to_string())), rc: rc.clone() },
             other => other,
         };
-        Ok(Stores { left: mail.unwrap_or_else(|| open(&p.left)), right })
+        Ok(Stores { left: open(&p.left)?, right })
     }
 
     pub fn side(&self, s: Side) -> &Store {
@@ -180,6 +186,7 @@ fn load_fast(dirs: &Dirs, p: &Profile, stores: &Stores) -> Option<Fast> {
     let there = match &stores.right {
         Store::Local(root) => root.is_dir(),
         Store::Remote { rc, fs } => !store::is_empty(rc, fs).ok()?,
+        Store::Device(d) => d.stat("").ok()?.is_some(),
         Store::Mail(_) => false,
     };
     (there && f.key == fast_key(p) && (0..RESCAN_DAYS * 86_400).contains(&age)).then_some(f)
@@ -210,7 +217,7 @@ pub fn prepare(dirs: &Dirs, p: &Profile, restore: bool, pr: &Progress) -> Result
     }
     pr.stage("Connecting");
     let mut stores = Stores::open(dirs, p)?;
-    let filter = Filter::new(p)?;
+    let filter = Filter::new(&p.exclude)?;
     let mut held = None;
     if let (Store::Local(source), true, false) = (&stores.left, p.snapshot && p.mode != Mode::Sync, restore) {
         pr.stage("Making a snapshot");
@@ -218,7 +225,7 @@ pub fn prepare(dirs: &Dirs, p: &Profile, restore: bool, pr: &Progress) -> Result
         (held, stores.left) = (Some(s), Store::Local(inside));
     }
     pr.stage("Looking through both folders");
-    let links = !p.remote_engine() || p.mode == Mode::Archive;
+    let links = p.mode == Mode::Archive || !p.remote_engine() && !p.left.is_device() && !p.right.is_device();
     let remembered = if restore { None } else { load_fast(dirs, p, &stores) };
     let fast = remembered.as_ref().map(|f| f.scanned);
     let (left, right) = std::thread::scope(|s| {
@@ -264,12 +271,11 @@ pub fn prepare(dirs: &Dirs, p: &Profile, restore: bool, pr: &Progress) -> Result
 
     let content = compare_contents(p, &stores, &left, &right, pr)?;
     pr.stage("Comparing");
-    let mut made = plan::make(&plan::Input { profile: p, left: &left, right: &right, state: &state, content: &content, restore }, &filter);
-    if let (Store::Local(a), Store::Local(b), true, false) = (&stores.left, &stores.right, p.detect_moves, restore) {
+    let mut made = plan::make(&plan::Input { profile: p, left: &left, right: &right, state: &state, content: &content, restore });
+    if stores.left.can_hash() && stores.right.can_hash() && p.detect_moves && !restore {
         plan::find_moves(&mut made.items, &|side, old, new| {
-            let (source, dest) = if side == Side::Right { (a, b) } else { (b, a) };
-            let hash = |p: std::path::PathBuf| store::hash_file(&p, &pr.meter).ok();
-            hash(source.join(new)).is_some_and(|h| hash(dest.join(old)) == Some(h))
+            let hash = |s: Side, path: &str| stores.side(s).hash(path, &pr.meter).ok();
+            hash(side.other(), new).is_some_and(|h| hash(side, old) == Some(h))
         });
         pr.meter.check()?;
     }
@@ -408,8 +414,8 @@ fn archive(dirs: &Dirs, pre: &Prepared, pr: &Progress, report: &mut Report) -> R
 /// Compares what's in the files where the date isn't enough: always if the profile says so, and for
 /// syncs to avoid calling two identical files a conflict.
 fn compare_contents(p: &Profile, stores: &Stores, left: &Scan, right: &Scan, pr: &Progress) -> Result<BTreeMap<String, bool>> {
-    let (Store::Local(a), Store::Local(b)) = (&stores.left, &stores.right) else { return Ok(BTreeMap::new()) };
-    if !p.compare_content && p.mode != Mode::Sync {
+    let possible = stores.left.can_hash() && stores.right.can_hash();
+    if !possible || !p.compare_content && p.mode != Mode::Sync {
         return Ok(BTreeMap::new());
     }
     let todo: Vec<&String> =
@@ -427,7 +433,7 @@ fn compare_contents(p: &Profile, stores: &Stores, left: &Scan, right: &Scan, pr:
     let results: Vec<(String, Option<bool>)> = pool.install(|| {
         todo.par_iter()
             .map(|path| {
-                let same = || -> Result<bool> { Ok(store::hash_file(&a.join(path), &pr.meter)? == store::hash_file(&b.join(path), &pr.meter)?) };
+                let same = || -> Result<bool> { Ok(stores.left.hash(path, &pr.meter)? == stores.right.hash(path, &pr.meter)?) };
                 ((*path).clone(), same().ok())
             })
             .collect()
@@ -727,10 +733,7 @@ fn execute(dirs: &Dirs, pre: Prepared, opt: Options, pr: &Progress, report: &mut
 
     pr.stage("Finishing");
     for s in [&pre.stores.left, &pre.stores.right] {
-        if let Store::Local(root) = s
-            && let Ok(f) = std::fs::File::open(root)
-            && let Err(e) = rustix::fs::syncfs(&f)
-        {
+        if let Err(e) = s.flush() {
             report.errors.push(format!("The drive reported a problem while saving: {e}"));
         }
     }
@@ -796,18 +799,15 @@ fn save_fast(dirs: &Dirs, pre: &Prepared, done: &Done, pr: &Progress) -> Result<
 
 fn check_space(pre: &Prepared) -> Result<()> {
     for side in [Side::Left, Side::Right] {
-        let Store::Local(root) = pre.stores.side(side) else { continue };
         let need: u64 = pre.items.iter().filter(|i| i.action == Action::Copy(side)).map(Item::bytes).sum();
-        let mut at = root.as_path();
-        while !at.exists() {
-            let Some(up) = at.parent() else { break };
-            at = up;
+        if need == 0 {
+            continue;
         }
-        if let Ok(v) = rustix::fs::statvfs(at) {
-            let free = v.f_bavail.saturating_mul(v.f_frsize);
-            if need > free {
-                bail!("There isn't enough space on {}: {} needed, {} free.", root.display(), size(need), size(free));
-            }
+        if let Some(free) = pre.stores.side(side).free_space()
+            && need > free
+        {
+            let path = if side == Side::Left { &pre.profile.left.path } else { &pre.profile.right.path };
+            bail!("There isn't enough space on {path}: {} needed, {} free.", size(need), size(free));
         }
     }
     Ok(())
@@ -960,13 +960,11 @@ impl Job<'_> {
     /// Folder permissions go on last. The owner can always write, or files added to a folder that
     /// was read-only for a while could never be copied.
     fn dir_mode(&self, i: &Item) {
-        use std::os::unix::fs::PermissionsExt;
         if let Action::Copy(to) = i.action
-            && let Store::Local(root) = self.pre.stores.side(to)
             && let Some(e) = i.on(to.other())
             && e.mode != 0
         {
-            let _ = std::fs::set_permissions(root.join(&i.path), std::fs::Permissions::from_mode(e.mode & 0o777 | 0o700));
+            self.pre.stores.side(to).set_dir_mode(&i.path, e.mode);
         }
     }
 }
@@ -1028,8 +1026,12 @@ pub fn restore_version(dirs: &Dirs, p: &Profile, v: &Version) -> Result<()> {
     let stores = Stores::open(dirs, p)?;
     let to = if p.mode == Mode::Sync { v.side } else { Side::Left };
     let (from, store) = (stores.side(v.side), stores.side(to));
-    if let (Store::Local(root), Some((parent, _))) = (store, v.path.rsplit_once('/')) {
-        std::fs::create_dir_all(root.join(parent))?;
+    if let Some((parent, _)) = v.path.rsplit_once('/') {
+        match store {
+            Store::Local(root) => std::fs::create_dir_all(root.join(parent))?,
+            Store::Device(d) => d.below(parent).create_root()?,
+            _ => {}
+        }
     }
     let now = store.stat(&v.path)?;
     if now.as_ref().is_some_and(Entry::is_dir) {
@@ -1061,9 +1063,11 @@ pub fn check(dirs: &Dirs, p: &Profile, pr: &Progress) -> Report {
     let mut work = || -> Result<()> {
         let _held = lock(dirs, &p.id)?;
         let stores = Stores::open(dirs, p)?;
-        let Store::Local(root) = &stores.right else { bail!("Only unencrypted, uncompressed folders on this computer can be checked.") };
+        if !stores.right.can_hash() {
+            bail!("Only unencrypted, uncompressed folders on a computer can be checked.");
+        }
         pr.stage("Reading every file");
-        let scan = stores.right.scan(&Filter::new(p)?, true, &pr.meter)?;
+        let scan = stores.right.scan(&Filter::new(&p.exclude)?, true, &pr.meter)?;
         if scan.missing {
             bail!("{} doesn't exist.", p.right.path);
         }
@@ -1079,7 +1083,7 @@ pub fn check(dirs: &Dirs, p: &Profile, pr: &Progress) -> Report {
             files
                 .par_iter()
                 .map(|(path, e)| {
-                    let h = store::hash_file(&root.join(path), &pr.meter);
+                    let h = stores.right.hash(path, &pr.meter);
                     pr.done.fetch_add(1, Ordering::Relaxed);
                     ((*path).clone(), *e, h)
                 })

@@ -46,9 +46,21 @@ pub struct Temp(pub std::path::PathBuf);
 
 impl Temp {
     pub fn new() -> Result<Temp> {
+        Temp::inside(std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, Into::into))
+    }
+
+    /// For a file that may not fit in memory.
+    pub fn on_disk(size: u64) -> Result<Temp> {
+        let t = Temp::inside("/var/tmp".into())?;
+        if twinhold_link::files::free_space(&t.0).is_some_and(|free| free < size) {
+            bail!("can't be passed on, because there isn't enough space for it in /var/tmp");
+        }
+        Ok(t)
+    }
+
+    fn inside(base: std::path::PathBuf) -> Result<Temp> {
         use std::os::unix::fs::DirBuilderExt;
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let base = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, Into::into);
         let dir = base.join(format!("twinhold-compare-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
         Ok(Temp(dir))

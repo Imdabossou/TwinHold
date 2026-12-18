@@ -27,6 +27,11 @@ const fn f(key: &'static str, label: &'static str, secret: bool, needed: bool) -
 
 pub const SERVICES: &[Service] = &[
     Service {
+        id: DEVICE,
+        label: "Computer with TwinHold Link",
+        fields: &[f("address", "Address", false, true), f("code", "Pairing code", false, true)],
+    },
+    Service {
         id: "sftp",
         label: "SFTP (SSH)",
         fields: &[
@@ -89,6 +94,8 @@ const MAIL_FIELDS: &[Field] =
 /// Not rclone's, but set up in the same place. See `mailbox.rs`.
 pub const MAILBOX: &str = "mailbox";
 pub const POP3: &str = "pop3";
+/// See `devices.rs`.
+pub const DEVICE: &str = "device";
 
 pub fn valid_name(name: &str) -> Result<()> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || name.starts_with('-') {
@@ -194,7 +201,7 @@ mod tests {
         }
         let config = t.path().join("rclone.conf");
         std::fs::write(&config, "").unwrap();
-        let sftp = &SERVICES[0];
+        let sftp = SERVICES.iter().find(|s| s.id == "sftp").unwrap();
         let go = |name: &str, host: &str, pass: &str| {
             add(sftp, name, &[host.into(), port.to_string(), "u".into(), pass.into(), String::new()], Some(&config), &Meter::default())
         };

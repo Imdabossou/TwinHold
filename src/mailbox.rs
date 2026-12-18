@@ -1,7 +1,6 @@
 //! Backs up mailboxes over IMAP or POP3. Every message becomes an .eml file, in folders like the mailbox's.
 //! The mailbox is only ever read.
 
-use crate::filter::Filter;
 use crate::model::{Dirs, write_private};
 use crate::store::{Entry, Kind, Meter, Scan};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -11,6 +10,7 @@ use std::io::{BufRead, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use twinhold_link::files::Filter;
 
 /// A source like `mailbox:work`.
 pub const PREFIX: &str = "mailbox:";

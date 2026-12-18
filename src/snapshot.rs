@@ -1,12 +1,12 @@
 //! Copies from a btrfs snapshot, so files that are in use are copied as they were at one moment.
 
-use crate::filter::TMP_PREFIX;
 use crate::model::mounts;
 use anyhow::{Context, Result, bail};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
+use twinhold_link::files::TMP_PREFIX;
 
 const BTRFS: i64 = 0x9123_683E;
 /// The inode number of the top of every btrfs subvolume.

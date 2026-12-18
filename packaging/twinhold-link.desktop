@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TwinHold Link
+GenericName=Folder Sharing for Backups
+Comment=Let TwinHold on another computer back up folders from this one
+Exec=twinhold-link
+Icon=twinhold-link
+Terminal=false
+Categories=Utility;Network;
+Keywords=backup;sync;share;remote;
+StartupWMClass=twinhold-link

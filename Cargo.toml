@@ -1,3 +1,6 @@
+[workspace]
+members = ["link"]
+
 [package]
 name = "twinhold"
 version = "0.1.0"
@@ -12,7 +15,6 @@ blake3 = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland", "persistence"] }
 egui_extras = "0.37"
-ignore = "0.4"
 imap = { version = "3.0.0-alpha.15", default-features = false }
 imap-proto = "0.16"
 lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "rustls", "ring", "rustls-native-certs"] }
@@ -27,6 +29,7 @@ rustls-native-certs = "0.8.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 similar = "3"
+twinhold-link = { path = "link" }
 xattr = "1"
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 zip = { version = "9.10.0", default-features = false, features = ["deflate", "aes-crypto"] }

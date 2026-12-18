@@ -1,6 +1,5 @@
 //! Decides what a run would do. Pure logic: nothing here touches a file.
 
-use crate::filter::Filter;
 use crate::model::{Conflict, Mode, Profile};
 use crate::store::{Entry, Kind, Scan, same_time};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -126,7 +125,8 @@ pub fn find_moves(items: &mut Vec<Item>, identical: &dyn Fn(Side, &str, &str) ->
         for (k, new) in new {
             let (Some(new), Some(Some(old))) = (new, gone.get(&k)) else { continue };
             let (from, to) = (items[*old].path.clone(), items[new].path.clone());
-            if identical(side, &from, &to) {
+            // Where case doesn't matter, the new name already seems taken by the old one.
+            if from.to_lowercase() != to.to_lowercase() && identical(side, &from, &to) {
                 let i = &mut items[new];
                 (i.action, i.planned, i.why, i.from) = (Action::Move(side), Action::Move(side), "Moved or renamed", Some(from));
                 drop.insert(*old);
@@ -144,11 +144,12 @@ pub fn within(path: &str, set: &BTreeSet<String>) -> bool {
     !set.is_empty() && (set.contains("") || set.contains(path) || path.match_indices('/').any(|(i, _)| set.contains(&path[..i])))
 }
 
-pub fn make(inp: &Input, filter: &Filter) -> Plan {
+pub fn make(inp: &Input) -> Plan {
     let no_mtime = inp.left.no_mtime || inp.right.no_mtime;
     let mut blocked: BTreeSet<String> = inp.left.blocked.union(&inp.right.blocked).cloned().collect();
     let mut plan = Plan { items: vec![], same: vec![], notes: vec![] };
     let mut too_big = 0;
+    let max_size = inp.profile.max_size_mb.saturating_mul(1_000_000);
     let paths: BTreeSet<&String> = inp.left.entries.keys().chain(inp.right.entries.keys()).collect();
     for path in paths {
         if within(path, &blocked) {
@@ -159,7 +160,7 @@ pub fn make(inp: &Input, filter: &Filter) -> Plan {
             continue;
         }
         // Judged on both sides together, so a file that grew past the limit doesn't look deleted.
-        if filter.max_size > 0 && l.into_iter().chain(r).any(|e| e.size > filter.max_size) {
+        if max_size > 0 && l.into_iter().chain(r).any(|e| e.size > max_size) {
             too_big += 1;
             continue;
         }
@@ -304,8 +305,7 @@ mod tests {
         Scan { entries: e.iter().map(|(p, e)| ((*p).to_owned(), e.clone())).collect(), ..Default::default() }
     }
     fn run(p: &Profile, l: &Scan, r: &Scan, state: &State) -> BTreeMap<String, Action> {
-        let filter = Filter::new(p).unwrap();
-        make(&Input { profile: p, left: l, right: r, state, content: &BTreeMap::new(), restore: false }, &filter)
+        make(&Input { profile: p, left: l, right: r, state, content: &BTreeMap::new(), restore: false })
             .items
             .into_iter()
             .map(|i| (i.path, i.action))
@@ -364,9 +364,7 @@ mod tests {
     fn renames_are_moves_only_when_certain() {
         let (l, r) = (scan(&[("b", f(5, 0)), ("x1", f(9, 0)), ("x2", f(9, 0))]), scan(&[("a", f(5, 0)), ("x", f(9, 0))]));
         let prof = p(Mode::Mirror);
-        let filter = Filter::new(&prof).unwrap();
-        let items =
-            || make(&Input { profile: &prof, left: &l, right: &r, state: &State::new(), content: &BTreeMap::new(), restore: false }, &filter).items;
+        let items = || make(&Input { profile: &prof, left: &l, right: &r, state: &State::new(), content: &BTreeMap::new(), restore: false }).items;
         let mut v = items();
         find_moves(&mut v, &|_, _, _| true);
         let got: Vec<_> = v.iter().map(|i| (i.path.as_str(), i.action, i.from.as_deref())).collect();
@@ -415,9 +413,7 @@ mod tests {
         let many: Vec<(String, Entry)> = (0..20).map(|i| (format!("f{i:02}"), f(1, 0))).collect();
         let r = Scan { entries: many.into_iter().collect(), ..Default::default() };
         let (l, prof) = (scan(&[]), p(Mode::Mirror));
-        let filter = Filter::new(&prof).unwrap();
-        let items =
-            make(&Input { profile: &prof, left: &l, right: &r, state: &State::new(), content: &BTreeMap::new(), restore: false }, &filter).items;
+        let items = make(&Input { profile: &prof, left: &l, right: &r, state: &State::new(), content: &BTreeMap::new(), restore: false }).items;
         assert!(alarm(&items, &l, &r, 50).is_some());
         assert!(alarm(&items, &l, &r, 0).is_none());
         assert!(alarm(&items[..5], &l, &r, 50).is_none());

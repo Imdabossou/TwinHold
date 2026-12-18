@@ -1,7 +1,7 @@
 //! Reads the desktop's accent colour so the app matches the rest of the system.
 //!
 //! Uses the XDG settings portal, which covers every desktop that implements it, and follows changes
-//! live. When a desktop doesn't report one, the app stays monochrome.
+//! live. Windows has it in the registry. Anywhere else, the app stays monochrome.
 
 use eframe::egui::{self, Color32};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -58,10 +58,28 @@ fn contrast(a: Color32, b: Color32) -> f32 {
 }
 
 /// The portal gives sRGB as 0-1 floats. Anything out of range means "no accent set".
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn from_portal(rgb: [f64; 3]) -> Option<[u8; 3]> {
     rgb.iter().all(|v| (0.0..=1.0).contains(v)).then(|| rgb.map(|v| (v * 255.0).round() as u8))
 }
 
+/// Windows keeps it as AABBGGRR. It's only read at the start.
+#[cfg(windows)]
+fn follow(ctx: &egui::Context) {
+    let mut c = std::process::Command::new("reg");
+    crate::background::quiet(&mut c);
+    let out = c.args(["query", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "AccentColor"]).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let value = text.split_whitespace().find_map(|w| u32::from_str_radix(w.strip_prefix("0x")?, 16).ok());
+    set(value.map(|v| [v as u8, (v >> 8) as u8, (v >> 16) as u8]), ctx);
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn follow(ctx: &egui::Context) {
+    set(None, ctx);
+}
+
+#[cfg(target_os = "linux")]
 fn follow(ctx: &egui::Context) {
     use zbus::blocking::{Connection, Proxy};
     use zbus::zvariant::Value;

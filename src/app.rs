@@ -6,8 +6,7 @@ use crate::model::{Conflict, DAYS, Dirs, Email, Mode, Power, Profile, Schedule};
 use crate::plan::{Action, Item, Side};
 use crate::run::{self, Options, Prepared, Progress, Report, Status, Version, size};
 use crate::store::{Entry, Kind};
-use crate::theme::{self, Tone, card, palette, tone};
-use crate::{compare, conditions, mailbox, rclone, remotes, schedule};
+use crate::{compare, conditions, devices, mailbox, rclone, remotes, schedule};
 use chrono::{Local, TimeZone};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, vec2};
 use egui_extras::{Column, TableBuilder};
@@ -17,6 +16,7 @@ use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use twinhold_link::theme::{self, Tone, card, palette, tone};
 
 const APP: &str = "TwinHold";
 
@@ -118,6 +118,8 @@ struct Editor {
     error: String,
     /// A folder being chosen in the system's dialog, and for which side.
     picking: Option<(Side, Picked)>,
+    /// Whether the devices were asked what they share.
+    asked: bool,
 }
 
 enum Ask {
@@ -159,6 +161,11 @@ pub struct App {
     /// A file being chosen to import from (true) or export to.
     file: Option<(bool, Picked)>,
     mailboxes: Vec<String>,
+    /// Computers with TwinHold Link, and the folders they share.
+    devices: Vec<String>,
+    shared: Vec<String>,
+    /// Asking the devices what they share now.
+    asking: Option<std::sync::mpsc::Receiver<()>>,
     message: (String, bool),
     remotes: Option<Vec<String>>,
     closing: bool,
@@ -168,7 +175,7 @@ pub struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, args: &[String]) -> App {
-        crate::system_accent::start(&cc.egui_ctx);
+        twinhold_link::system_accent::start(&cc.egui_ctx);
         theme::fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
         let prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
@@ -198,6 +205,9 @@ impl App {
             places: false,
             file: None,
             mailboxes: vec![],
+            devices: vec![],
+            shared: vec![],
+            asking: None,
             message: (String::new(), false),
             remotes: rclone::remotes(),
             closing: false,
@@ -384,9 +394,27 @@ impl App {
         self.profiles.iter().find(|p| p.id == id).map_or(id, |p| &p.name)
     }
 
+    /// Shows what's known about the devices straight away, and what they share now as soon as they answer.
+    fn ask_devices(&mut self, ctx: &egui::Context) {
+        self.find_places();
+        if self.devices.is_empty() || self.asking.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (dirs, ctx) = (self.dirs.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            devices::refresh(&dirs);
+            let _ = tx.send(());
+            ctx.request_repaint();
+        });
+        self.asking = Some(rx);
+    }
+
     fn find_places(&mut self) {
         self.remotes = rclone::remotes();
         self.mailboxes = mailbox::load(&self.dirs).into_keys().map(|n| format!("{}{n}", mailbox::PREFIX)).collect();
+        self.devices = devices::load(&self.dirs).into_keys().map(|n| format!("{}{n}", devices::PREFIX)).collect();
+        self.shared = devices::places(&self.dirs);
     }
 
     fn remove_remote(&mut self, ctx: &egui::Context, path: String) {
@@ -394,7 +422,10 @@ impl App {
         self.start(ctx, "Servers and accounts", false, move |_| {
             let done = match path.strip_prefix(mailbox::PREFIX) {
                 Some(name) if !name.is_empty() => mailbox::remove(&dirs, name),
-                _ => remotes::remove(path.trim_end_matches(':'), None),
+                _ => match path.strip_prefix(devices::PREFIX) {
+                    Some(name) if !name.is_empty() => devices::remove(&dirs, name),
+                    _ => remotes::remove(path.trim_end_matches(':'), None),
+                },
             };
             Outcome::RemoteRemoved(path, done)
         });
@@ -460,7 +491,6 @@ impl App {
     }
 
     fn edit(&mut self, profile: Profile) {
-        self.find_places();
         let has_password = !profile.id.is_empty() && self.dirs.password(&profile.id).is_some();
         self.editor = Some(Editor {
             profile,
@@ -470,6 +500,7 @@ impl App {
             has_password,
             error: String::new(),
             picking: None,
+            asked: false,
         });
     }
 
@@ -534,6 +565,14 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         theme::refresh(&ctx, &mut self.last_accent);
+        if let Some(ed) = self.editor.as_mut().filter(|e| !e.asked) {
+            ed.asked = true;
+            self.ask_devices(&ctx);
+        }
+        if self.asking.as_ref().is_some_and(|rx| !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))) {
+            self.asking = None;
+            self.shared = devices::places(&self.dirs);
+        }
         if ctx.input(|i| i.viewport().close_requested())
             && let Some(job) = &self.job
         {
@@ -1076,7 +1115,7 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(RichText::new(if new { "New profile" } else { "Edit profile" }).size(22.0).strong());
             ui.add_space(6.0);
-            form(ui, ed, self.remotes.as_deref(), &self.mailboxes);
+            form(ui, ed, self.remotes.as_deref(), &self.mailboxes, &self.shared);
             if std::mem::take(&mut ed.add_remote) {
                 self.remote = Some(RemoteForm::default());
             }
@@ -1195,7 +1234,9 @@ impl App {
             let (service, name, values) = (&remotes::SERVICES[form.service], form.name.trim().to_owned(), form.values.clone());
             let dirs = self.dirs.clone();
             self.start(ctx, "New remote", true, move |pr| {
-                let done = if matches!(service.id, remotes::MAILBOX | remotes::POP3) {
+                let done = if service.id == remotes::DEVICE {
+                    devices::add(&dirs, &name, &values)
+                } else if matches!(service.id, remotes::MAILBOX | remotes::POP3) {
                     mailbox::add(&dirs, &name, service.id == remotes::POP3, &values)
                 } else {
                     remotes::add(service, &name, &values, None, &pr.meter)
@@ -1222,7 +1263,7 @@ impl App {
             ui.label(RichText::new("Where profiles can copy to and from, besides folders on this computer.").weak());
             ui.add_space(6.0);
             egui::ScrollArea::vertical().max_height(280.0).min_scrolled_height(280.0).auto_shrink([false, false]).show(ui, |ui| {
-                let all = self.remotes.iter().flatten().chain(&self.mailboxes);
+                let all = self.devices.iter().chain(self.remotes.iter().flatten()).chain(&self.mailboxes);
                 for path in all {
                     ui.horizontal(|ui| {
                         if ui.add_enabled(idle, egui::Button::new("Remove…")).clicked() {
@@ -1236,7 +1277,7 @@ impl App {
                         }
                     });
                 }
-                if self.remotes.iter().flatten().chain(&self.mailboxes).next().is_none() {
+                if self.devices.is_empty() && self.mailboxes.is_empty() && self.remotes.iter().flatten().next().is_none() {
                     ui.label(RichText::new("None yet.").weak());
                 }
             });
@@ -1457,7 +1498,7 @@ impl App {
             ),
             Ask::RemoveRemote(path) => (
                 "Remove this server or account?",
-                format!("{path}\nIts settings and password are removed here, also for other programs that use rclone. The files there stay, but profiles that use it stop working."),
+                format!("{path}\nIts settings and password are removed here, and remotes also for other programs that use rclone. The files there stay, but profiles that use it stop working."),
                 "Remove",
             ),
         };
@@ -1513,7 +1554,7 @@ fn profile_row(ui: &mut egui::Ui, p: &Profile, selected: bool, status: &str, col
     resp
 }
 
-fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>, mailboxes: &[String]) {
+fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>, mailboxes: &[String], shared: &[String]) {
     let p = &mut ed.profile;
     let picking = ed.picking.is_some();
     let mut add_remote = false;
@@ -1543,7 +1584,7 @@ fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>, mailboxe
                 }
                 let mail = if side == Side::Left { mailboxes } else { &[] };
                 egui::ComboBox::from_id_salt(label).selected_text("Remotes").width(90.0).show_ui(ui, |ui| {
-                    for r in remotes.unwrap_or_default().iter().chain(mail) {
+                    for r in shared.iter().chain(remotes.unwrap_or_default()).chain(mail) {
                         if ui.selectable_label(loc.path.starts_with(r.as_str()), r).clicked() {
                             loc.path.clone_from(r);
                         }
@@ -1555,8 +1596,8 @@ fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>, mailboxe
             });
         }
         let hint = match remotes {
-            None => "Install rclone to use SFTP, cloud storage or encryption.",
-            Some([]) => "For SFTP, S3, Google Drive and others, add a server or account under Remotes.",
+            None => "Add another computer under Remotes. Install rclone to use SFTP, cloud storage or encryption.",
+            Some([]) => "For another computer, SFTP, S3, Google Drive and others, add a server or account under Remotes.",
             Some(_) => "Remotes are the servers and accounts set up in rclone. Type the folder after the colon.",
         };
         field(ui, "", |ui| ui.label(RichText::new(hint).weak()));

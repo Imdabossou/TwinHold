@@ -51,7 +51,7 @@ impl Env {
     }
     /// Paths on one side, without TwinHold's own folder.
     fn tree(&self, side: &str) -> Vec<String> {
-        let f = Filter::new(&Profile::default()).unwrap();
+        let f = Filter::new(&Profile::default().exclude).unwrap();
         Store::Local(self.at(side)).scan(&f, true, &Meter::default()).unwrap().entries.into_keys().collect()
     }
     fn versions(&self) -> Vec<Version> {
@@ -698,4 +698,179 @@ fn dated_destinations_start_anew_each_day() {
     e.put("l/a", "a");
     assert_eq!(e.ok().copied, 1);
     assert_eq!(e.get(&format!("r/{}/a", Local::now().format("%Y"))).as_deref(), Some("a"));
+}
+
+/// Moves one side to a "device" on this computer, sharing the folder it's in.
+fn on_device(e: &mut Env, side: Side) -> twinhold_link::server::Server {
+    let dir = if side == Side::Left { "l" } else { "r" };
+    let home = twinhold_link::config::Home(e.at(&format!("link-{dir}")));
+    home.update(|c| {
+        c.port = 0;
+        Ok(())
+    })
+    .unwrap();
+    home.add_folder(&e.at(dir), false).unwrap();
+    let server = twinhold_link::server::Server::start(&home).unwrap();
+    let name = format!("dev-{dir}");
+    crate::devices::add(&e.dirs, &name, &[format!("127.0.0.1:{}", server.port), home.start_pairing().unwrap()]).unwrap();
+    let path = format!("device:{name}/{dir}");
+    assert!(crate::devices::places(&e.dirs).contains(&path));
+    (if side == Side::Left { &mut e.p.left } else { &mut e.p.right }).path = path;
+    server
+}
+
+#[test]
+fn backups_go_to_a_device_and_back() {
+    let mut e = Env::new(Mode::Mirror);
+    let _d = on_device(&mut e, Side::Right);
+    e.put("l/a/b.txt", "one");
+    e.put("l/c.txt", "see");
+    e.put("l/empty", "");
+    fs::set_permissions(e.at("l/a"), fs::Permissions::from_mode(0o750)).unwrap();
+    e.age("l/a/b.txt", 5000);
+    assert_eq!(e.ok().copied, 3);
+    assert_eq!(e.get("r/a/b.txt").as_deref(), Some("one"));
+    assert_eq!(fs::metadata(e.at("r/a")).unwrap().permissions().mode() & 0o777, 0o750);
+    assert!(e.ok().actions.is_empty());
+
+    e.put("l/a/b.txt", "two!");
+    fs::remove_file(e.at("l/c.txt")).unwrap();
+    let r = e.ok();
+    assert_eq!((r.copied, r.deleted), (1, 1));
+    assert_eq!((e.get("r/a/b.txt").as_deref(), e.get("r/c.txt")), (Some("two!"), None));
+    let v = e.versions();
+    assert_eq!(v.len(), 2);
+    let old = v.iter().find(|v| v.path == "a/b.txt").unwrap();
+    restore_version(&e.dirs, &e.p, old).unwrap();
+    assert_eq!(e.get("l/a/b.txt").as_deref(), Some("one"));
+
+    fs::remove_dir_all(e.at("l")).unwrap();
+    let pre = prepare(&e.dirs, &e.p, true, &Progress::default()).unwrap();
+    let r = run_prepared(&e.dirs, pre, Options { force: true, ..Default::default() }, &Progress::default());
+    assert_eq!(r.status, Status::Ok, "{r:?}");
+    assert_eq!(e.get("l/a/b.txt").as_deref(), Some("two!"));
+}
+
+#[test]
+fn a_device_is_mirrored_with_moves_and_protected_when_it_goes_away() {
+    let mut e = Env::new(Mode::Mirror);
+    let _d = on_device(&mut e, Side::Left);
+    for n in 0..5 {
+        e.put(&format!("l/{n}"), &format!("file {n}"));
+    }
+    e.age("l/3", 9000);
+    assert_eq!(e.ok().copied, 5);
+    fs::create_dir(e.at("l/sub")).unwrap();
+    fs::rename(e.at("l/3"), e.at("l/sub/three")).unwrap();
+    let r = e.ok();
+    assert_eq!((r.moved, r.copied, r.deleted), (1, 0, 0), "{r:?}");
+    assert_eq!(e.get("r/sub/three").as_deref(), Some("file 3"));
+
+    fs::rename(e.at("l"), e.at("unplugged")).unwrap();
+    let r = e.run_with(Options { force: true, ..Default::default() });
+    assert_eq!(r.status, Status::Failed);
+    assert!(r.message.contains("isn't there right now"), "{}", r.message);
+    assert_eq!(e.get("r/0").as_deref(), Some("file 0"));
+}
+
+#[test]
+fn a_read_only_device_can_be_backed_up_but_not_changed() {
+    let mut e = Env::new(Mode::Mirror);
+    let _d = on_device(&mut e, Side::Left);
+    let home = twinhold_link::config::Home(e.at("link-l"));
+    home.update(|c| {
+        c.folders[0].read_only = true;
+        Ok(())
+    })
+    .unwrap();
+    e.put("l/a", "x");
+    assert_eq!(e.ok().copied, 1);
+    e.p.mode = Mode::Sync;
+    e.put("r/b", "y");
+    let r = e.run_with(Options::default());
+    assert_eq!(r.status, Status::Problems);
+    assert!(r.errors[0].contains("read-only"), "{r:?}");
+    assert_eq!((e.get("l/b"), e.get("r/b").as_deref()), (None, Some("y")));
+}
+
+#[test]
+fn two_devices_stay_in_sync() {
+    let mut e = Env::new(Mode::Sync);
+    let (_a, _b) = (on_device(&mut e, Side::Left), on_device(&mut e, Side::Right));
+    e.put("l/a", "left");
+    e.put("r/b", "right");
+    e.put("l/same", "same");
+    e.put("r/same", "same");
+    e.age("r/same", 300);
+    assert_eq!(e.ok().copied, 2);
+    assert_eq!((e.get("l/b").as_deref(), e.get("r/a").as_deref()), (Some("right"), Some("left")));
+    fs::remove_file(e.at("r/a")).unwrap();
+    e.put("l/b", "newer left");
+    e.put("r/b", "newer right, too");
+    e.age("r/b", 100);
+    e.run_with(Options { force: true, ..Default::default() });
+    assert_eq!(e.get("l/a"), None);
+    assert_eq!((e.get("l/b").as_deref(), e.get("r/b").as_deref()), (Some("newer left"), Some("newer left")));
+    for side in ["l", "r"] {
+        let other = e.tree(side).into_iter().find(|n| n.contains("conflict")).unwrap();
+        assert_eq!(e.get(&format!("{side}/{other}")).as_deref(), Some("newer right, too"));
+    }
+    assert!(e.ok().actions.is_empty());
+}
+
+#[test]
+fn devices_and_remotes_work_together() {
+    if !have_rclone() {
+        return;
+    }
+    let mut e = Env::new(Mode::Mirror);
+    let _d = on_device(&mut e, Side::Left);
+    e.p.encrypt = true;
+    e.dirs.set_password(&e.p.id, "secret").unwrap();
+    e.put("l/a/x", "from the device");
+    assert_eq!(e.ok().copied, 1);
+    assert!(e.ok().actions.is_empty());
+    fs::remove_file(e.at("l/a/x")).unwrap();
+    let pre = prepare(&e.dirs, &e.p, true, &Progress::default()).unwrap();
+    let r = run_prepared(&e.dirs, pre, Options { force: true, ..Default::default() }, &Progress::default());
+    assert_eq!((r.status, e.get("l/a/x").as_deref()), (Status::Ok, Some("from the device")), "{r:?}");
+
+    e.p.right.path = "device:dev-l/l/other".into();
+    assert!(e.p.validate().is_err(), "encrypting onto a device isn't supported");
+}
+
+#[test]
+fn archives_and_checks_work_on_a_device() {
+    let mut e = Env::new(Mode::Archive);
+    let _d = on_device(&mut e, Side::Right);
+    e.put("l/a", "x");
+    e.ok();
+    assert_eq!(e.tree("r").len(), 1);
+
+    e.p.mode = Mode::Backup;
+    e.p.right.path += "/deeper";
+    e.ok();
+    assert_eq!(check(&e.dirs, &e.p, &Progress::default()).status, Status::Ok);
+    let when = fs::metadata(e.at("r/deeper/a")).unwrap().modified().unwrap();
+    fs::write(e.at("r/deeper/a"), "y").unwrap();
+    fs::File::options().write(true).open(e.at("r/deeper/a")).unwrap().set_modified(when).unwrap();
+    let r = check(&e.dirs, &e.p, &Progress::default());
+    assert!(r.errors[0].contains("damaged"), "{r:?}");
+    e.p.compare_content = true;
+    assert_eq!(e.ok().copied, 1);
+    assert_eq!(e.get("r/deeper/a").as_deref(), Some("x"));
+}
+
+#[test]
+fn a_device_that_is_off_fails_cleanly() {
+    let mut e = Env::new(Mode::Mirror);
+    let d = on_device(&mut e, Side::Right);
+    e.put("l/a", "x");
+    e.ok();
+    drop(d);
+    let r = e.run_with(Options::default());
+    assert_eq!(r.status, Status::Failed);
+    assert!(r.message.contains("can't be reached"), "{}", r.message);
+    crate::devices::remove(&e.dirs, "dev-r").unwrap();
+    assert!(e.run_with(Options::default()).message.contains("There's no device"));
 }

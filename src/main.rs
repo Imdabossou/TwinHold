@@ -3,7 +3,7 @@ mod archive;
 mod compare;
 mod computers;
 mod conditions;
-mod filter;
+mod devices;
 mod health;
 mod mail;
 mod mailbox;
@@ -17,8 +17,6 @@ mod schedule;
 mod script;
 mod snapshot;
 mod store;
-mod system_accent;
-mod theme;
 mod watch;
 
 use model::{Dirs, Profile};
@@ -38,6 +36,8 @@ Usage:
   twinhold run --all                run every profile, one after the other
   twinhold run --group <name>       run every profile in a group
   twinhold check <profile>          look for damaged files at the destination
+  twinhold pair <name> <address> <code>
+                                    add a computer that runs TwinHold Link
   twinhold export [<profile>...]    print profiles, without passwords, to import elsewhere
   twinhold import <file>            add exported profiles, with their schedules turned off
 
@@ -68,6 +68,10 @@ fn main() -> ExitCode {
         ["list", "--json"] => list_json(&dirs),
         ["export", keys @ ..] => export(&dirs, keys),
         ["import", rest @ ..] => import(&dirs, rest),
+        ["pair", name, address, code] => devices::add(&dirs, name, &[(*address).into(), (*code).into()]).map(|()| {
+            devices::places(&dirs).iter().for_each(|p| out(p));
+            0
+        }),
         ["preview", key] => preview(&dirs, key),
         ["check", key] => dirs.find(key).map(|p| {
             let r = run::check(&dirs, &p, &Progress::default());

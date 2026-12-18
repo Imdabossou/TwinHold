@@ -2,8 +2,9 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::{Path, PathBuf};
+use twinhold_link::files;
+pub use twinhold_link::files::{mounts, write_private};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "lowercase")]
@@ -149,6 +150,13 @@ impl Location {
     pub fn is_mailbox(&self) -> bool {
         self.path.trim().starts_with(crate::mailbox::PREFIX)
     }
+    /// A folder on another computer that runs TwinHold Link.
+    pub fn is_device(&self) -> bool {
+        self.path.trim().starts_with(crate::devices::PREFIX)
+    }
+    fn needs_rclone(&self) -> bool {
+        self.is_remote() && !self.is_mailbox() && !self.is_device()
+    }
     pub fn local(&self) -> Option<PathBuf> {
         if self.is_remote() {
             return None;
@@ -285,7 +293,7 @@ impl Default for Profile {
             mode: Mode::Backup,
             left: Location::default(),
             right: Location::default(),
-            exclude: "lost+found/\n.Trash-*/\n".into(),
+            exclude: "lost+found/\n.Trash-*/\n/$RECYCLE.BIN/\n/System Volume Information/\n".into(),
             max_size_mb: 0,
             compare_content: false,
             verify: false,
@@ -352,9 +360,17 @@ impl Profile {
             bail!("Only a folder on this computer can be archived.");
         }
         if self.remote_engine() && self.compare_content && self.mode != Mode::Archive {
-            bail!("Comparing file contents only works between two unencrypted folders on this computer.");
+            bail!("Comparing file contents only works between unencrypted folders on computers.");
         }
-        crate::filter::Filter::new(self)?;
+        for loc in [&self.left, &self.right] {
+            if loc.is_device() {
+                crate::devices::split(&loc.path)?;
+            }
+        }
+        if self.right.is_device() && self.mode != Mode::Archive && (self.encrypt || self.compress) {
+            bail!("Files on another computer can't be encrypted or compressed. Its drive can be encrypted instead.");
+        }
+        files::Filter::new(&self.exclude)?;
         crate::script::validate(&self.script)?;
         if let (Some(a), Some(b)) = (self.left.local(), self.right.local()) {
             let (a, b) = (real(&a), real(&b));
@@ -406,7 +422,7 @@ impl Profile {
     pub fn remote_engine(&self) -> bool {
         // Archives have the zip format's own encryption and compression.
         let layered = self.mode != Mode::Archive && (self.encrypt || self.compress);
-        self.left.is_remote() && !self.left.is_mailbox() || self.right.is_remote() || layered
+        self.left.needs_rclone() || self.right.needs_rclone() || layered
     }
 }
 
@@ -616,56 +632,9 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-/// Writes through a temporary file, so a crash never leaves half a file, readable only by the user.
-pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let dir = path.parent().context("no parent folder")?;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    let tmp = dir.join(format!(".{}.{}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    let write = || -> Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    };
-    write().inspect_err(|_| drop(std::fs::remove_file(&tmp))).with_context(|| format!("Couldn't write {}", path.display()))
-}
-
-/// The mount point holding `path`, unless it's the root filesystem.
+/// The mount point holding `path`, which doesn't have to exist, unless it's the root filesystem.
 pub fn mount_of(path: &Path) -> Option<PathBuf> {
-    let path = real(path);
-    let best = mounts().into_iter().map(|(m, _)| m).filter(|m| path.starts_with(m)).max_by_key(|m| m.as_os_str().len())?;
-    (best != Path::new("/")).then_some(best)
-}
-
-/// Every mount point, with its filesystem's options.
-pub fn mounts() -> Vec<(PathBuf, String)> {
-    let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    let options = |l: &str| l.rsplit(' ').next().unwrap_or_default().to_owned();
-    table.lines().filter_map(|l| Some((unescape(l.split(' ').nth(4)?), options(l)))).collect()
-}
-
-/// mountinfo writes spaces and other odd characters as octal, like `\040`.
-fn unescape(s: &str) -> PathBuf {
-    use std::os::unix::ffi::OsStringExt;
-    let b = s.as_bytes();
-    let (mut out, mut i) = (vec![], 0);
-    while i < b.len() {
-        let code = (b[i] == b'\\').then(|| s.get(i + 1..i + 4)).flatten().and_then(|o| u8::from_str_radix(o, 8).ok());
-        match code {
-            Some(c) => {
-                out.push(c);
-                i += 4;
-            }
-            None => {
-                out.push(b[i]);
-                i += 1;
-            }
-        }
-    }
-    PathBuf::from(std::ffi::OsString::from_vec(out))
+    files::mount_of(&real(path))
 }
 
 #[cfg(test)]
@@ -786,10 +755,5 @@ mod tests {
         let ask = |c: &str| d.encryption_password(&Profile { id: "x".into(), password_command: c.into(), ..Default::default() });
         assert!(ask("").is_err() && ask("echo no >&2; exit 1").is_err() && ask("true").is_err());
         assert_eq!(ask("printf ' a b\nnote\n'").unwrap(), " a b");
-    }
-
-    #[test]
-    fn unescapes_mount_points() {
-        assert_eq!(unescape("/run/media/My\\040Disk"), PathBuf::from("/run/media/My Disk"));
     }
 }

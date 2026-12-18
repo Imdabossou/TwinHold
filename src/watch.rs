@@ -2,7 +2,6 @@
 //! Each run is its own process, so a crash or a long run never holds up the others.
 
 use crate::conditions::programs;
-use crate::filter::Filter;
 use crate::model::{Dirs, Mode, Profile, mount_of};
 use anyhow::{Context, Result};
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -11,6 +10,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
+use twinhold_link::files::Filter;
 
 const TICK: Duration = Duration::from_secs(2);
 
@@ -135,7 +135,7 @@ fn watch_files(p: &Profile, tx: &Sender<Event>) -> Result<notify::RecommendedWat
     }
     let roots: Vec<PathBuf> = roots.iter().map(|r| r.canonicalize().with_context(|| r.display().to_string())).collect::<Result<_>>()?;
     anyhow::ensure!(!roots.is_empty(), "only folders on this computer can be watched");
-    let (filter, inside, tx, id) = (Filter::new(p)?, roots.clone(), tx.clone(), p.id.clone());
+    let (filter, inside, tx, id) = (Filter::new(&p.exclude)?, roots.clone(), tx.clone(), p.id.clone());
     let mut w = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
         let Ok(e) = e else {
             let _ = tx.send(Event::Lost(id.clone()));
