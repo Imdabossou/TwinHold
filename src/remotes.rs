@@ -79,20 +79,16 @@ pub const SERVICES: &[Service] = &[
     Service { id: "dropbox", label: "Dropbox", fields: &[] },
     Service { id: "box", label: "Box", fields: &[] },
     Service { id: "pcloud", label: "pCloud", fields: &[] },
-    Service {
-        id: MAILBOX,
-        label: "Mailbox (IMAP), to back up",
-        fields: &[
-            f("server", "Server", false, true),
-            f("port", "Port", false, false),
-            f("user", "User name", false, true),
-            f("pass", "Password", true, true),
-        ],
-    },
+    Service { id: MAILBOX, label: "Mailbox (IMAP), to back up", fields: MAIL_FIELDS },
+    Service { id: POP3, label: "Mailbox (POP3), to back up", fields: MAIL_FIELDS },
 ];
+
+const MAIL_FIELDS: &[Field] =
+    &[f("server", "Server", false, true), f("port", "Port", false, false), f("user", "User name", false, true), f("pass", "Password", true, true)];
 
 /// Not rclone's, but set up in the same place. See `mailbox.rs`.
 pub const MAILBOX: &str = "mailbox";
+pub const POP3: &str = "pop3";
 
 pub fn valid_name(name: &str) -> Result<()> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || name.starts_with('-') {
@@ -133,6 +129,11 @@ pub fn add(service: &Service, name: &str, values: &[String], config: Option<&Pat
     }
     rc.call("config/create", json!({ "name": name, "type": service.id, "parameters": p, "opt": { "obscure": true, "nonInteractive": true } }))?;
     try_out(&rc, name)
+}
+
+/// Makes rclone forget a remote. What's stored there stays.
+pub fn remove(name: &str, config: Option<&Path>) -> Result<()> {
+    Rclone::start_with(config)?.call("config/delete", json!({ "name": name })).map(drop)
 }
 
 fn try_out(rc: &Rclone, name: &str) -> Result<()> {
@@ -205,6 +206,8 @@ mod tests {
             go("c", " ", ""),
         );
         let saved = std::fs::read_to_string(&config).unwrap();
+        remove("box", Some(&config)).unwrap();
+        assert!(!std::fs::read_to_string(&config).unwrap().contains("[box]"));
         let _ = server.kill();
         let _ = server.wait();
         assert!(results.0.is_err());

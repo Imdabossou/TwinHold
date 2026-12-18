@@ -59,14 +59,14 @@ This lets any program you run delete subvolumes, so only add it if you accept th
 
 ## Remotes
 
-Install `rclone`, then choose **Remotes** and **Add a server or account** beside a folder. Cloud accounts open your browser to sign in. Pick the new remote from the same list and type the folder after the colon. Anything set up with `rclone config` is in the list too.
+Install `rclone`, then choose **Remotes** and **Add a server or account** beside a folder. Cloud accounts open your browser to sign in. Pick the new remote from the same list and type the folder after the colon. Anything set up with `rclone config` is in the list too. **More > Servers and accounts** shows them all and removes ones you no longer need.
 
 - Symbolic links, permissions and extended attributes aren't copied to remotes or encrypted folders.
 - Some remotes don't store file dates. Backup and mirror then only notice changes in size, and sync isn't available.
 
 ## Mailboxes
 
-Add a **Mailbox (IMAP)** under Remotes and choose it as the source of a backup or mirror. Each message becomes an `.eml` file. The mailbox itself is never changed, so messages can't be put back into it. Use an app password if your provider needs one. Gmail lists every message again under `[Gmail]/All Mail`, so leave that folder out with a pattern if you don't want both. To remove a mailbox, delete its entry from `~/.config/twinhold/mailboxes.json`.
+Add a **Mailbox (IMAP)** or **Mailbox (POP3)** under Remotes and choose it as the source of a backup or mirror. Each message becomes an `.eml` file. The mailbox itself is never changed, so messages can't be put back into it. Use an app password if your provider needs one. Gmail lists every message again under `[Gmail]/All Mail`, so leave that folder out with a pattern if you don't want both. POP3 only reaches the inbox, so prefer IMAP where you can.
 
 ## Encryption and compression
 

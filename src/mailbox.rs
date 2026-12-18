@@ -1,4 +1,4 @@
-//! Backs up mailboxes over IMAP. Every message becomes an .eml file, in folders like the mailbox's.
+//! Backs up mailboxes over IMAP or POP3. Every message becomes an .eml file, in folders like the mailbox's.
 //! The mailbox is only ever read.
 
 use crate::filter::Filter;
@@ -7,7 +7,7 @@ use crate::store::{Entry, Kind, Meter, Scan};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +22,8 @@ pub struct Account {
     pub user: String,
     /// Off only for a server on this computer, such as a mail bridge.
     pub tls: bool,
+    #[serde(default)]
+    pub pop3: bool,
 }
 
 fn secret(name: &str) -> String {
@@ -32,23 +34,36 @@ pub fn load(dirs: &Dirs) -> BTreeMap<String, Account> {
     std::fs::read(dirs.config.join("mailboxes.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-/// Saves an account once signing in has worked. `values` are the fields of the "mailbox" service.
-pub fn add(dirs: &Dirs, name: &str, values: &[String]) -> Result<()> {
+/// Saves an account once signing in has worked. `values` are the fields of the mailbox services.
+pub fn add(dirs: &Dirs, name: &str, pop3: bool, values: &[String]) -> Result<()> {
     crate::remotes::valid_name(name)?;
     let mut all = load(dirs);
     if all.contains_key(name) {
         bail!("There's already a mailbox called {name}.");
     }
     let get = |n: usize| values.get(n).map_or("", |v| v.trim());
-    let port = if get(1).is_empty() { 993 } else { get(1).parse().context("The port isn't a number")? };
-    let mut a = Account { server: get(0).into(), port, user: get(2).into(), tls: true };
+    let usual = if pop3 { 995 } else { 993 };
+    let port = if get(1).is_empty() { usual } else { get(1).parse().context("The port isn't a number")? };
+    let mut a = Account { server: get(0).into(), port, user: get(2).into(), tls: true, pop3 };
     ensure!(!a.server.is_empty() && !a.user.is_empty(), "Fill in the server and the user name.");
-    a.tls = !(local(&a.server) && port != 993);
+    a.tls = !(local(&a.server) && port != usual);
     let password = values.get(3).map_or("", String::as_str);
-    connect(&a, password)?.logout().ok();
+    connect(&a, password)?.end();
     dirs.set_password(&secret(name), password)?;
     all.insert(name.to_owned(), a);
-    write_private(&dirs.config.join("mailboxes.json"), &serde_json::to_vec_pretty(&all)?)
+    save(dirs, &all)
+}
+
+fn save(dirs: &Dirs, all: &BTreeMap<String, Account>) -> Result<()> {
+    write_private(&dirs.config.join("mailboxes.json"), &serde_json::to_vec_pretty(all)?)
+}
+
+/// Forgets an account and its password. The mailbox and its backups stay.
+pub fn remove(dirs: &Dirs, name: &str) -> Result<()> {
+    let mut all = load(dirs);
+    all.remove(name).with_context(|| format!("There's no mailbox called {name}."))?;
+    save(dirs, &all)?;
+    dirs.forget_password(&secret(name))
 }
 
 fn local(server: &str) -> bool {
@@ -57,7 +72,80 @@ fn local(server: &str) -> bool {
 
 trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}
-type Session = imap::Session<Box<dyn Stream>>;
+
+enum Session {
+    /// The connection, and the folder that's open in it.
+    Imap(Box<imap::Session<Box<dyn Stream>>>, String),
+    Pop(Pop),
+}
+
+impl Session {
+    fn end(&mut self) {
+        match self {
+            Session::Imap(s, _) => drop(s.logout()),
+            Session::Pop(p) => drop(p.ask("QUIT")),
+        }
+    }
+}
+
+/// POP3 only has one list of messages. Nothing is deleted, because DELE is never sent.
+struct Pop(std::io::BufReader<Box<dyn Stream>>);
+
+impl Pop {
+    fn new(stream: Box<dyn Stream>, a: &Account, password: &str) -> Result<Pop> {
+        ensure!(!a.user.contains(['\r', '\n']) && !password.contains(['\r', '\n']), "The user name or password has a line break in it.");
+        let mut p = Pop(std::io::BufReader::new(stream));
+        p.answer()?;
+        p.ask(&format!("USER {}", a.user)).and_then(|_| p.ask(&format!("PASS {password}"))).context(SIGN_IN)?;
+        Ok(p)
+    }
+
+    fn line(&mut self) -> Result<Vec<u8>> {
+        let mut line = vec![];
+        // Nobody sends lines this long on purpose.
+        let n = (&mut self.0).take(16 << 20).read_until(b'\n', &mut line)?;
+        ensure!(n > 0 && line.ends_with(b"\n"), "The connection to the mail server broke off");
+        Ok(line)
+    }
+
+    fn answer(&mut self) -> Result<String> {
+        let line = String::from_utf8_lossy(&self.line()?).trim_end().to_owned();
+        match line.strip_prefix("+OK") {
+            Some(rest) => Ok(rest.trim().to_owned()),
+            None => bail!("{}", line.trim_start_matches("-ERR").trim()),
+        }
+    }
+
+    fn ask(&mut self, command: &str) -> Result<String> {
+        let to = self.0.get_mut();
+        to.write_all(format!("{command}\r\n").as_bytes())?;
+        to.flush()?;
+        self.answer()
+    }
+
+    /// An answer of many lines ends with a lone dot. Lines that start with one have it doubled.
+    fn body(&mut self, command: &str) -> Result<Vec<u8>> {
+        self.ask(command)?;
+        let mut all = vec![];
+        loop {
+            let line = self.line()?;
+            match line.strip_prefix(b".") {
+                Some(b"\r\n" | b"\n") => return Ok(all),
+                Some(rest) => all.extend(rest),
+                None => all.extend(line),
+            }
+        }
+    }
+
+    /// The second word of each line, by message number.
+    fn table(&mut self, command: &str) -> Result<BTreeMap<u32, String>> {
+        let text = String::from_utf8_lossy(&self.body(command)?).into_owned();
+        let row = |l: &str| l.split_once(' ').and_then(|(n, v)| Some((n.parse().ok()?, v.trim().to_owned())));
+        text.lines().map(|l| row(l).context("The mail server's list can't be read")).collect()
+    }
+}
+
+const SIGN_IN: &str = "Signing in to the mailbox didn't work";
 
 fn connect(a: &Account, password: &str) -> Result<Session> {
     let fail = || format!("Couldn't connect to {}", a.server);
@@ -85,9 +173,13 @@ fn connect(a: &Account, password: &str) -> Result<Session> {
         ensure!(local(&a.server), "The password isn't sent to another computer without encryption.");
         Box::new(tcp)
     };
+    if a.pop3 {
+        return Ok(Session::Pop(Pop::new(stream, a, password)?));
+    }
     let mut client = imap::Client::new(stream);
     client.read_greeting().with_context(fail)?;
-    client.login(&a.user, password).map_err(|(e, _)| e).context("Signing in to the mailbox didn't work")
+    let s = client.login(&a.user, password).map_err(|(e, _)| e).context(SIGN_IN)?;
+    Ok(Session::Imap(Box::new(s), String::new()))
 }
 
 /// A folder has the number 0, which no message has.
@@ -98,8 +190,7 @@ struct Message {
 }
 
 pub struct Mail {
-    /// The connection, and the folder that's open in it.
-    session: Mutex<(Session, String)>,
+    session: Mutex<Session>,
     found: Mutex<BTreeMap<String, Message>>,
 }
 
@@ -109,12 +200,18 @@ impl Mail {
         let all = load(dirs);
         let a = all.get(name).with_context(|| format!("There's no mailbox called \"{name}\". Add it under Remotes."))?;
         let password = dirs.password(&secret(name)).context("The mailbox's password isn't saved. Add the mailbox again.")?;
-        Ok(Mail { session: Mutex::new((connect(a, &password)?, String::new())), found: Mutex::default() })
+        Ok(Mail { session: Mutex::new(connect(a, &password)?), found: Mutex::default() })
     }
 
     pub fn scan(&self, filter: &Filter, meter: &Meter, out: &mut Scan) -> Result<()> {
         let mut guard = self.session.lock().unwrap();
-        let (s, open) = &mut *guard;
+        let (s, open) = match &mut *guard {
+            Session::Imap(s, open) => (s, open),
+            Session::Pop(p) => {
+                *self.found.lock().unwrap() = scan_pop(p, filter, out)?;
+                return Ok(());
+            }
+        };
         let folders: Vec<(String, String)> = s
             .list(Some(""), Some("*"))?
             .iter()
@@ -191,15 +288,23 @@ impl Mail {
             (m.folder.clone(), m.uid, m.entry.mtime)
         };
         let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let (s, open) = &mut *guard;
-        if *open != folder {
-            s.examine(&folder)?;
-            *open = folder;
-        }
-        let got = s.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")?;
-        let body = got.iter().find(|m| m.uid == Some(uid)).and_then(|m| m.body()).context("is no longer in the mailbox")?;
         let mut f = std::fs::File::create(to)?;
-        f.write_all(body)?;
+        let mtime = match &mut *guard {
+            Session::Imap(s, open) => {
+                if *open != folder {
+                    s.examine(&folder)?;
+                    *open = folder;
+                }
+                let got = s.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")?;
+                f.write_all(got.iter().find(|m| m.uid == Some(uid)).and_then(|m| m.body()).context("is no longer in the mailbox")?)?;
+                mtime
+            }
+            Session::Pop(p) => {
+                let body = p.body(&format!("RETR {uid}"))?;
+                f.write_all(&body)?;
+                sent(&body).unwrap_or(mtime)
+            }
+        };
         f.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_nanos(mtime.max(0) as u64))?;
         Ok(())
     }
@@ -208,9 +313,42 @@ impl Mail {
 impl Drop for Mail {
     fn drop(&mut self) {
         if let Ok(s) = self.session.get_mut() {
-            let _ = s.0.logout();
+            s.end();
         }
     }
+}
+
+/// Messages are told apart by the name the server gives each one, which never changes.
+fn scan_pop(p: &mut Pop, filter: &Filter, out: &mut Scan) -> Result<BTreeMap<String, Message>> {
+    const INBOX: &str = "Inbox";
+    let names = p.table("UIDL").context("This server doesn't name its messages, so they can't be backed up")?;
+    let sizes = p.table("LIST")?;
+    let mut found = BTreeMap::new();
+    let mut add = |path: String, uid, entry: Entry| {
+        out.entries.insert(path.clone(), entry.clone());
+        if found.insert(path.clone(), Message { folder: String::new(), uid, entry }).is_some() {
+            out.block(&path, "the server gave two messages the same name");
+        }
+    };
+    add(INBOX.to_owned(), 0, Entry { kind: Kind::Dir, size: 0, mtime: 0, mode: 0 });
+    for (n, name) in names {
+        // The server's own names may hold any character.
+        let path = format!("{INBOX}/{}.eml", &blake3::hash(name.as_bytes()).to_hex()[..24]);
+        if !filter.excluded_deep(&path, false) {
+            let size = sizes.get(&n).and_then(|s| s.parse().ok()).context("The mail server's list can't be read")?;
+            add(path, n, Entry { kind: Kind::File, size, mtime: 0, mode: 0 });
+        }
+    }
+    Ok(found)
+}
+
+/// When a message says it was sent, in nanoseconds since 1970.
+fn sent(message: &[u8]) -> Option<i64> {
+    let head = String::from_utf8_lossy(&message[..message.len().min(64 << 10)]).into_owned();
+    let line = head.lines().take_while(|l| !l.is_empty()).find(|l| l.get(..5).is_some_and(|n| n.eq_ignore_ascii_case("date:")))?;
+    // Some add the time zone's name in brackets.
+    let date = line[5..].split('(').next()?.trim();
+    chrono::DateTime::parse_from_rfc2822(date).ok()?.timestamp_nanos_opt()
 }
 
 /// A folder's path on disk. Nothing the server sends can lead outside the backup.
@@ -266,6 +404,47 @@ pub mod tests {
         assert_eq!(folder_path("../../etc", Some("/")), "_/_/etc");
         assert_eq!(folder_path("a/b", Some(".")), "a_b");
         assert_eq!(folder_path("bad &code", None), "bad &code");
+    }
+
+    #[test]
+    fn dates_come_from_the_header_only() {
+        assert_eq!(sent(b"To: x\r\ndate: Wed, 17 Jul 2024 02:44:25 +0200 (CEST)\r\n\r\nhi"), Some(1_721_177_065_000_000_000));
+        assert_eq!(sent(b"To: x\r\n\r\nDate: Wed, 17 Jul 2024 02:44:25 +0200\r\n"), None);
+    }
+
+    /// The same over POP3.
+    pub fn serve_pop(messages: Arc<Mutex<BTreeMap<u32, String>>>) -> u16 {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in server.incoming().flatten() {
+                let all: Vec<(u32, String)> = messages.lock().unwrap().clone().into_iter().collect();
+                std::thread::spawn(move || {
+                    let mut w = s.try_clone().unwrap();
+                    write!(w, "+OK ready\r\n").unwrap();
+                    for line in BufReader::new(s).lines().map_while(Result::ok) {
+                        let list = |f: &dyn Fn(&(u32, String)) -> String| {
+                            let rows: String = all.iter().enumerate().map(|(n, m)| format!("{} {}\r\n", n + 1, f(m))).collect();
+                            format!("+OK\r\n{rows}.\r\n")
+                        };
+                        let r = match line.split_once(' ').unwrap_or((&line, "")) {
+                            ("PASS", "right") | ("USER", _) => "+OK\r\n".into(),
+                            ("UIDL", _) => list(&|m| format!("id/{}", m.0)),
+                            ("LIST", _) => list(&|m| m.1.len().to_string()),
+                            ("RETR", n) => {
+                                let text = &all[n.parse::<usize>().unwrap() - 1].1;
+                                format!("+OK\r\n{}.\r\n", text.replace("\n.", "\n.."))
+                            }
+                            _ => "-ERR no\r\n".into(),
+                        };
+                        if w.write_all(r.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        port
     }
 
     /// A small mail server holding these messages in INBOX, for as many connections as needed.

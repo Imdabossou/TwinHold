@@ -601,6 +601,12 @@ impl Dirs {
         };
         Ok(password.to_owned())
     }
+    pub fn forget_password(&self, id: &str) -> Result<()> {
+        match std::fs::remove_file(self.secret_path(id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
     pub fn set_password(&self, id: &str, password: &str) -> Result<()> {
         write_private(&self.secret_path(id), password.as_bytes())
     }

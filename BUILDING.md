@@ -29,7 +29,7 @@ CI runs these and builds the Linux `.tar.gz`. Pushing a `v*` tag publishes it as
 | `src/run.rs` | Carries out runs: locking, copying, old versions, sync state, logs, restoring |
 | `src/archive.rs` | Writes and checks zip archives |
 | `src/snapshot.rs` | btrfs snapshots to copy from |
-| `src/mailbox.rs` | Mailboxes as a source, over IMAP |
+| `src/mailbox.rs` | Mailboxes as a source, over IMAP or POP3 |
 | `src/remotes.rs` | Setting up servers and cloud accounts in rclone |
 | `src/script.rs` | Per-profile scripts |
 | `src/compare.rs` | Side-by-side comparison of text files |

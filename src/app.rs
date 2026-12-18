@@ -70,6 +70,7 @@ enum Outcome {
     Computers(Vec<(String, anyhow::Result<Vec<Summary>>)>),
     /// Something done on another computer, and what to say about it.
     Elsewhere(anyhow::Result<String>),
+    RemoteRemoved(String, anyhow::Result<()>),
 }
 
 #[derive(Default)]
@@ -82,6 +83,7 @@ struct ComputersView {
     message: (String, bool),
 }
 
+#[derive(Default)]
 struct RemoteForm {
     service: usize,
     name: String,
@@ -124,6 +126,8 @@ enum Ask {
     RestoreVersion(Box<Version>),
     /// Replacing a profile on another computer.
     Send(Computer),
+    /// A server, account or mailbox, as it's written in a path.
+    RemoveRemote(String),
 }
 
 pub struct App {
@@ -150,6 +154,8 @@ pub struct App {
     remote: Option<RemoteForm>,
     compared: Option<(String, Vec<compare::Row>)>,
     computers: Option<ComputersView>,
+    /// The list of servers and accounts is open.
+    places: bool,
     /// A file being chosen to import from (true) or export to.
     file: Option<(bool, Picked)>,
     mailboxes: Vec<String>,
@@ -189,6 +195,7 @@ impl App {
             remote: None,
             compared: None,
             computers: None,
+            places: false,
             file: None,
             mailboxes: vec![],
             message: (String::new(), false),
@@ -339,8 +346,7 @@ impl App {
             Outcome::Compared(path, Err(e)) => self.message = (format!("{path}: {e:#}"), true),
             Outcome::RemoteAdded(name, Ok(())) => {
                 self.remote = None;
-                self.remotes = rclone::remotes();
-                self.mailboxes = self.mailbox_paths();
+                self.find_places();
                 self.message = (format!("Added {name}. Choose it under Remotes."), false);
             }
             Outcome::RemoteAdded(_, Err(e)) => match &mut self.remote {
@@ -361,6 +367,13 @@ impl App {
                 }
                 self.ask_computers(ctx);
             }
+            Outcome::RemoteRemoved(name, result) => {
+                self.find_places();
+                self.message = match result {
+                    Ok(()) => (format!("Removed {name}"), false),
+                    Err(e) => (format!("Couldn't remove {name}: {e:#}"), true),
+                };
+            }
             Outcome::Mailed(Ok(())) => self.message = ("The test email was sent.".into(), false),
             Outcome::Mailed(Err(e)) => self.message = (format!("The test email failed: {e:#}"), true),
             Outcome::Restored(Err(e), path) => self.message = (format!("Couldn't restore {path}: {e:#}"), true),
@@ -371,8 +384,20 @@ impl App {
         self.profiles.iter().find(|p| p.id == id).map_or(id, |p| &p.name)
     }
 
-    fn mailbox_paths(&self) -> Vec<String> {
-        mailbox::load(&self.dirs).into_keys().map(|n| format!("{}{n}", mailbox::PREFIX)).collect()
+    fn find_places(&mut self) {
+        self.remotes = rclone::remotes();
+        self.mailboxes = mailbox::load(&self.dirs).into_keys().map(|n| format!("{}{n}", mailbox::PREFIX)).collect();
+    }
+
+    fn remove_remote(&mut self, ctx: &egui::Context, path: String) {
+        let dirs = self.dirs.clone();
+        self.start(ctx, "Servers and accounts", false, move |_| {
+            let done = match path.strip_prefix(mailbox::PREFIX) {
+                Some(name) if !name.is_empty() => mailbox::remove(&dirs, name),
+                _ => remotes::remove(path.trim_end_matches(':'), None),
+            };
+            Outcome::RemoteRemoved(path, done)
+        });
     }
 
     fn ask_computers(&mut self, ctx: &egui::Context) {
@@ -435,8 +460,7 @@ impl App {
     }
 
     fn edit(&mut self, profile: Profile) {
-        self.remotes = rclone::remotes();
-        self.mailboxes = self.mailbox_paths();
+        self.find_places();
         let has_password = !profile.id.is_empty() && self.dirs.password(&profile.id).is_some();
         self.editor = Some(Editor {
             profile,
@@ -542,6 +566,7 @@ impl eframe::App for App {
             }
         });
         self.mail_dialog(&ctx);
+        self.places_dialog(&ctx);
         self.remote_dialog(&ctx);
         self.compare_dialog(&ctx);
         self.computers_dialog(&ctx);
@@ -579,6 +604,10 @@ impl App {
                 egui::containers::menu::MenuButton::from_button(egui::Button::new("More…").min_size(row)).ui(ui, |ui| {
                     if ui.button("Email settings…").clicked() {
                         self.mail = Some(MailForm { settings: mail::load(&self.dirs), password: String::new(), error: String::new() });
+                    }
+                    if ui.add_enabled(free, egui::Button::new("Servers and accounts…")).clicked() {
+                        self.places = true;
+                        self.find_places();
                     }
                     if ui.add_enabled(free, egui::Button::new("Other computers…")).clicked() {
                         self.computers = Some(ComputersView { all: computers::load(&self.dirs), ..Default::default() });
@@ -1049,7 +1078,7 @@ impl App {
             ui.add_space(6.0);
             form(ui, ed, self.remotes.as_deref(), &self.mailboxes);
             if std::mem::take(&mut ed.add_remote) {
-                self.remote = Some(RemoteForm { service: 0, name: String::new(), values: vec![], error: String::new(), busy: false });
+                self.remote = Some(RemoteForm::default());
             }
         });
         if save {
@@ -1166,8 +1195,8 @@ impl App {
             let (service, name, values) = (&remotes::SERVICES[form.service], form.name.trim().to_owned(), form.values.clone());
             let dirs = self.dirs.clone();
             self.start(ctx, "New remote", true, move |pr| {
-                let done = if service.id == remotes::MAILBOX {
-                    mailbox::add(&dirs, &name, &values)
+                let done = if matches!(service.id, remotes::MAILBOX | remotes::POP3) {
+                    mailbox::add(&dirs, &name, service.id == remotes::POP3, &values)
                 } else {
                     remotes::add(service, &name, &values, None, &pr.meter)
                 };
@@ -1178,6 +1207,50 @@ impl App {
                 job.progress.meter.cancel.store(true, Ordering::Relaxed);
             }
             self.remote = None;
+        }
+    }
+
+    fn places_dialog(&mut self, ctx: &egui::Context) {
+        if !self.places {
+            return;
+        }
+        let idle = self.job.is_none();
+        let (mut add, mut close) = (false, false);
+        let response = egui::Modal::new(egui::Id::unique("places")).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.label(RichText::new("Servers and accounts").size(17.0).strong());
+            ui.label(RichText::new("Where profiles can copy to and from, besides folders on this computer.").weak());
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(280.0).min_scrolled_height(280.0).auto_shrink([false, false]).show(ui, |ui| {
+                let all = self.remotes.iter().flatten().chain(&self.mailboxes);
+                for path in all {
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(idle, egui::Button::new("Remove…")).clicked() {
+                            self.ask = Some(Ask::RemoveRemote(path.clone()));
+                        }
+                        ui.label(path);
+                        let uses = |p: &&Profile| [&p.left, &p.right].iter().any(|l| l.path.trim().starts_with(path.as_str()));
+                        let used: Vec<&str> = self.profiles.iter().filter(uses).map(|p| p.name.as_str()).collect();
+                        if !used.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(format!("Used by {}", used.join(", "))).weak()).truncate());
+                        }
+                    });
+                }
+                if self.remotes.iter().flatten().chain(&self.mailboxes).next().is_none() {
+                    ui.label(RichText::new("None yet.").weak());
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                add = ui.add_enabled(idle, primary(ui, "Add…", 100.0)).clicked();
+                close = ui.add(wide("Close")).clicked();
+            });
+        });
+        if add {
+            self.remote = Some(RemoteForm::default());
+        }
+        // Escape belongs to the dialog on top, if there is one.
+        if close || response.should_close() && self.ask.is_none() && self.remote.is_none() {
+            self.places = false;
         }
     }
 
@@ -1382,6 +1455,11 @@ impl App {
                 format!("{} already has a profile with this id. Its settings and schedule are replaced by the ones from this computer.", c.host),
                 "Replace",
             ),
+            Ask::RemoveRemote(path) => (
+                "Remove this server or account?",
+                format!("{path}\nIts settings and password are removed here, also for other programs that use rclone. The files there stay, but profiles that use it stop working."),
+                "Remove",
+            ),
         };
         let (mut yes, mut no) = (false, false);
         let response = egui::Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
@@ -1400,6 +1478,7 @@ impl App {
                 Some(Ask::Alarm(_)) => self.run_preview(ctx),
                 Some(Ask::DeleteProfile) => self.delete_profile(),
                 Some(Ask::Send(c)) => self.send_profile(ctx, c),
+                Some(Ask::RemoveRemote(path)) => self.remove_remote(ctx, path),
                 Some(Ask::RestoreVersion(v)) => {
                     if let Some(p) = self.current().cloned() {
                         let dirs = self.dirs.clone();

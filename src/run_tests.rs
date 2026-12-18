@@ -636,8 +636,9 @@ fn mailboxes_are_backed_up_and_mirrored() {
     let text = |n: u32| format!("Subject: {n}\r\n\r\nHello\r\n");
     let messages = Arc::new(Mutex::new(BTreeMap::from([(3, text(3)), (8, text(8))])));
     let port = crate::mailbox::tests::serve(messages.clone());
-    let add =
-        |name: &str, pass: &str| crate::mailbox::add(&e.dirs, name, &["127.0.0.1".into(), port.to_string(), "anna@example.com".into(), pass.into()]);
+    let add = |name: &str, pass: &str| {
+        crate::mailbox::add(&e.dirs, name, false, &["127.0.0.1".into(), port.to_string(), "anna@example.com".into(), pass.into()])
+    };
     assert!(add("work", "wrong").is_err());
     add("work", "right").unwrap();
     assert!(add("work", "right").is_err(), "taken");
@@ -655,6 +656,38 @@ fn mailboxes_are_backed_up_and_mirrored() {
     assert_eq!(e.ok().deleted, 1);
     assert!(prepare(&e.dirs, &e.p, true, &Progress::default()).is_err(), "no restoring into a mailbox");
     e.p.mode = Mode::Sync;
+    assert_eq!(e.run_with(Options::default()).status, Status::Failed);
+}
+
+#[test]
+fn pop3_mailboxes_are_backed_up() {
+    let mut e = Env::new(Mode::Mirror);
+    e.p.max_change_percent = 0;
+    let text = |n: u32| format!("Date: Wed, 17 Jul 2024 02:44:25 +0000\r\nSubject: {n}\r\n\r\n.\r\n..dots\r\nend\r\n");
+    let messages = Arc::new(Mutex::new(BTreeMap::from([(3, text(3)), (8, text(8))])));
+    let port = crate::mailbox::tests::serve_pop(messages.clone());
+    let add = |pass: &str| {
+        let values = ["127.0.0.1".into(), port.to_string(), "anna".into(), pass.into()];
+        crate::mailbox::add(&e.dirs, "old", true, &values)
+    };
+    assert!(add("wrong").is_err());
+    add("right").unwrap();
+    e.p.left.path = "mailbox:old".into();
+    assert_eq!(e.ok().copied, 2);
+    let files = e.tree("r");
+    assert_eq!(files.len(), 3, "{files:?}");
+    let mut got: Vec<String> = files[1..].iter().map(|f| e.get(&format!("r/{f}")).unwrap()).collect();
+    got.sort();
+    assert_eq!(got, [text(3), text(8)], "dots at the start of a line survive");
+    let date = fs::metadata(e.at("r").join(&files[1])).unwrap().modified().unwrap();
+    assert_eq!(DateTime::<Local>::from(date).timestamp(), 1_721_184_265);
+    assert!(e.ok().actions.is_empty());
+    messages.lock().unwrap().remove(&3);
+    let r = e.ok();
+    assert_eq!((r.copied, r.deleted), (0, 1), "numbers shift, names don't");
+    assert_eq!(e.get(&format!("r/{}", e.tree("r")[1])).unwrap(), text(8));
+    crate::mailbox::remove(&e.dirs, "old").unwrap();
+    assert!(e.dirs.password("_mailbox-old").is_none());
     assert_eq!(e.run_with(Options::default()).status, Status::Failed);
 }
 
