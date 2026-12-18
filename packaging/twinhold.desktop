@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TwinHold
+GenericName=Backup and Synchronisation
+Comment=Back up, mirror and synchronise folders
+Exec=twinhold
+Icon=twinhold
+Terminal=false
+Categories=Utility;Archiving;
+Keywords=backup;sync;mirror;copy;restore;
+StartupWMClass=twinhold

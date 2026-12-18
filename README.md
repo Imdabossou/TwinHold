@@ -1,0 +1,31 @@
+# <img src="assets/twinhold.png" width="36" align="top" alt=""> TwinHold
+
+**Keep a second copy of what matters, and see every change before it's made.**
+
+TwinHold backs up, mirrors and synchronises folders on Linux, to another drive, a server or the cloud. No account, no tracking.
+
+![Preview of a mirror run](docs/preview.png)
+
+## Features
+
+- **Backup, mirror or two-way sync**, with a preview where you can change any decision
+- **Old versions** of replaced and deleted files, restored with a click
+- **Careful by design**: it stops if a drive isn't mounted, a folder has vanished, or unusually many files would change
+- **Remote and cloud storage** through [rclone](https://rclone.org): SFTP, S3, WebDAV, Google Drive, OneDrive and more
+- **Encryption** of file contents and names, before they leave your computer
+- **Schedules** that run in the background without the window open, plus a command line for scripts
+
+<p>
+  <img src="docs/edit.png" width="385" alt="Editing a profile">
+  <img src="docs/history.png" width="385" alt="History, in the light theme">
+</p>
+
+## Download
+
+Get the Linux build from the [releases page](../../releases), unpack it and run `twinhold`. Install the `rclone` package too if you want remote storage or encryption. TwinHold is early software, so keep another copy of anything irreplaceable.
+
+The [user guide](docs/guide.md) covers profiles, restoring, remotes and the command line.
+
+## Licence
+
+Free and open source under the [GNU GPL v3 or later](LICENSE). Want to build it yourself? See [BUILDING.md](BUILDING.md).

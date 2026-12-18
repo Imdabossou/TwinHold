@@ -1,0 +1,474 @@
+//! One side of a profile: a local folder, or anything rclone can reach.
+
+use crate::filter::{Filter, OWN_DIR, TMP_PREFIX};
+use crate::rclone::Rclone;
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub enum Kind {
+    File,
+    Dir,
+    Link(String),
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Entry {
+    pub kind: Kind,
+    pub size: u64,
+    /// Nanoseconds since 1970.
+    pub mtime: i64,
+    #[serde(skip)]
+    pub mode: u32,
+}
+
+impl Entry {
+    pub fn is_dir(&self) -> bool {
+        self.kind == Kind::Dir
+    }
+
+    fn from_meta(path: &Path, m: &fs::Metadata) -> Result<Option<Entry>> {
+        let t = m.file_type();
+        let kind = if t.is_file() {
+            Kind::File
+        } else if t.is_dir() {
+            Kind::Dir
+        } else if t.is_symlink() {
+            match fs::read_link(path)?.to_str() {
+                Some(s) => Kind::Link(s.to_owned()),
+                None => return Ok(None),
+            }
+        } else {
+            return Ok(None);
+        };
+        let size = if kind == Kind::File { m.len() } else { 0 };
+        Ok(Some(Entry { kind, size, mtime: m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec()), mode: m.mode() & 0o7777 }))
+    }
+}
+
+/// Same date, allowing for storage that rounds it (FAT to 2 s, many remotes to 1 s or 1 ms).
+pub fn same_time(a: i64, b: i64) -> bool {
+    let diff = a.abs_diff(b);
+    diff < 1_000 || diff <= 2_000_000_000 && (a % 1_000_000 == 0 || b % 1_000_000 == 0)
+}
+
+#[derive(Default, Debug)]
+pub struct Scan {
+    pub entries: BTreeMap<String, Entry>,
+    /// Paths that exist but couldn't be read or can't be handled. Nothing at or below them is
+    /// touched on either side, because their real state is unknown.
+    pub blocked: BTreeSet<String>,
+    pub warnings: Vec<String>,
+    pub missing: bool,
+    pub no_mtime: bool,
+}
+
+impl Scan {
+    fn block(&mut self, path: &str, why: impl std::fmt::Display) {
+        self.blocked.insert(path.to_owned());
+        self.warnings.push(format!("{path}: {why}"));
+    }
+}
+
+#[derive(Clone)]
+pub enum Store {
+    Local(PathBuf),
+    Remote { rc: Arc<Rclone>, fs: Value },
+}
+
+/// Counters shared with whoever is watching a run.
+#[derive(Default)]
+pub struct Meter {
+    pub cancel: AtomicBool,
+    pub bytes: AtomicU64,
+    pub seen: AtomicU64,
+}
+
+impl Meter {
+    pub fn check(&self) -> Result<()> {
+        if self.cancel.load(Ordering::Relaxed) { Err(anyhow!("Stopped")) } else { Ok(()) }
+    }
+}
+
+impl Store {
+    pub fn scan(&self, filter: &Filter, links: bool, meter: &Meter) -> Result<Scan> {
+        let mut out = Scan::default();
+        match self {
+            Store::Local(root) => {
+                match fs::metadata(root) {
+                    Ok(m) if m.is_dir() => {}
+                    Ok(_) => bail!("{} isn't a folder", root.display()),
+                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Scan { missing: true, ..out }),
+                    Err(e) => return Err(e).with_context(|| format!("Can't open {}", root.display())),
+                }
+                // The top folder must be readable, or everything would look deleted.
+                fs::read_dir(root).with_context(|| format!("Can't read {}", root.display()))?;
+                walk(root, "", filter, links, meter, &mut out)?;
+            }
+            Store::Remote { rc, fs } => {
+                let info = rc.call("operations/fsinfo", json!({ "fs": fs }))?;
+                // rclone reports a precision of about 100 years when there are no dates at all.
+                out.no_mtime = info["Precision"].as_i64().is_none_or(|p| p > 60_000_000_000);
+                for (path, entry) in match list_remote(rc, fs, "")? {
+                    Some(l) => l,
+                    None => return Ok(Scan { missing: true, ..out }),
+                } {
+                    meter.check()?;
+                    meter.seen.fetch_add(1, Ordering::Relaxed);
+                    let dir = entry.as_ref().is_some_and(Entry::is_dir);
+                    if filter.excluded_deep(&path, dir) {
+                        continue;
+                    }
+                    match entry {
+                        Some(e) => {
+                            if out.entries.insert(path.clone(), e).is_some() {
+                                out.block(&path, "there are two items with this name");
+                            }
+                        }
+                        None => out.block(&path, "can't be copied because the remote doesn't give its size"),
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// None if there's nothing at `path`.
+    pub fn stat(&self, path: &str) -> Result<Option<Entry>> {
+        match self {
+            Store::Local(root) => {
+                let p = root.join(path);
+                match fs::symlink_metadata(&p) {
+                    Ok(m) => Entry::from_meta(&p, &m)?.map(Some).context("has an unexpected file type"),
+                    Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+                    Err(e) => Err(e.into()),
+                }
+            }
+            Store::Remote { rc, fs } => {
+                let item = &rc.call("operations/stat", json!({ "fs": fs, "remote": path }))?["item"];
+                if item.is_null() { Ok(None) } else { parse_item(item).map(Some).context("has no known size") }
+            }
+        }
+    }
+
+    pub fn create_root(&self) -> Result<()> {
+        match self {
+            Store::Local(root) => fs::create_dir_all(root).with_context(|| format!("Couldn't create {}", root.display())),
+            Store::Remote { rc, fs } => rc.call("operations/mkdir", json!({ "fs": fs, "remote": "" })).map(drop),
+        }
+    }
+
+    pub fn mkdir(&self, path: &str) -> Result<()> {
+        match self {
+            Store::Local(root) => match fs::create_dir(root.join(path)) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && root.join(path).is_dir() => Ok(()),
+                r => Ok(r?),
+            },
+            Store::Remote { rc, fs } => rc.call("operations/mkdir", json!({ "fs": fs, "remote": path })).map(drop),
+        }
+    }
+
+    pub fn remove_file(&self, path: &str) -> Result<()> {
+        match self {
+            Store::Local(root) => Ok(fs::remove_file(root.join(path))?),
+            Store::Remote { rc, fs } => rc.call("operations/deletefile", json!({ "fs": fs, "remote": path })).map(drop),
+        }
+    }
+
+    /// Removes a folder only if it's empty. False if something is still in it.
+    pub fn remove_dir(&self, path: &str) -> Result<bool> {
+        match self {
+            Store::Local(root) => match fs::remove_dir(root.join(path)) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => Ok(false),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
+                Err(e) => Err(e.into()),
+            },
+            Store::Remote { rc, fs } => match rc.call("operations/rmdir", json!({ "fs": fs, "remote": path })) {
+                Ok(_) => Ok(true),
+                // Bucket storage has no real folders: they vanish with their last file.
+                Err(e) if e.to_string().contains("directory not found") => Ok(true),
+                Err(e) if e.to_string().contains("not empty") => Ok(false),
+                Err(e) => Err(e),
+            },
+        }
+    }
+
+    /// Moves a file within this side, creating the folders above the new place.
+    pub fn rename(&self, from: &str, to: &str) -> Result<()> {
+        match self {
+            Store::Local(root) => {
+                let (a, b) = (root.join(from), root.join(to));
+                if let Some(parent) = b.parent() {
+                    let mode = if to.starts_with(OWN_DIR) { 0o700 } else { 0o777 };
+                    fs::DirBuilder::new().recursive(true).mode(mode).create(parent)?;
+                }
+                match fs::rename(&a, &b) {
+                    // A different drive mounted inside the folder.
+                    Err(e) if e.kind() == ErrorKind::CrossesDevices => {
+                        let entry = self.stat(from)?.context("is gone")?;
+                        copy_local(&a, &b, &entry, true, &Meter::default())?;
+                        Ok(fs::remove_file(&a)?)
+                    }
+                    r => Ok(r?),
+                }
+            }
+            Store::Remote { rc, fs } => {
+                rc.call("operations/movefile", json!({ "srcFs": fs, "srcRemote": from, "dstFs": fs, "dstRemote": to })).map(drop)
+            }
+        }
+    }
+
+    /// Everything under `dir`, unfiltered, with paths relative to it.
+    pub fn list(&self, dir: &str) -> Result<Vec<(String, Entry)>> {
+        match self {
+            Store::Local(root) => {
+                let mut scan = Scan::default();
+                let base = root.join(dir);
+                if base.is_dir() {
+                    walk(
+                        &base,
+                        "",
+                        &Filter::new(&crate::model::Profile { exclude: String::new(), ..Default::default() })?,
+                        true,
+                        &Meter::default(),
+                        &mut scan,
+                    )?;
+                }
+                Ok(scan.entries.into_iter().collect())
+            }
+            Store::Remote { rc, fs } => {
+                let prefix = format!("{dir}/");
+                let all = list_remote(rc, fs, dir)?.unwrap_or_default();
+                Ok(all.into_iter().filter_map(|(p, e)| Some((p.strip_prefix(&prefix)?.to_owned(), e?))).collect())
+            }
+        }
+    }
+
+    fn rclone_fs(&self) -> Value {
+        match self {
+            Store::Local(root) => json!(root.display().to_string()),
+            Store::Remote { fs, .. } => fs.clone(),
+        }
+    }
+}
+
+/// Whether the top of a remote has nothing in it, or doesn't exist.
+pub fn is_empty(rc: &Rclone, fs: &Value) -> Result<bool> {
+    match rc.call("operations/list", json!({ "fs": fs, "remote": "", "opt": { "noMimeType": true, "noModTime": true } })) {
+        Ok(v) => Ok(v["list"].as_array().is_none_or(Vec::is_empty)),
+        Err(e) if e.to_string().contains("directory not found") => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// Paths with what's there; no entry means the size isn't known.
+type Listing = Vec<(String, Option<Entry>)>;
+
+/// None if the folder doesn't exist.
+fn list_remote(rc: &Rclone, fs: &Value, dir: &str) -> Result<Option<Listing>> {
+    match rc.call("operations/list", json!({ "fs": fs, "remote": dir, "opt": { "recurse": true, "noMimeType": true } })) {
+        Ok(v) => {
+            let items = v["list"].as_array().cloned().unwrap_or_default();
+            Ok(Some(items.iter().filter_map(|i| Some((i["Path"].as_str()?.to_owned(), parse_item(i)))).collect()))
+        }
+        Err(e) if e.to_string().contains("directory not found") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_item(i: &Value) -> Option<Entry> {
+    let dir = i["IsDir"].as_bool().unwrap_or(false);
+    let size = i["Size"].as_i64().unwrap_or(-1);
+    if !dir && size < 0 {
+        return None;
+    }
+    let mtime = i["ModTime"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).and_then(|t| t.timestamp_nanos_opt()).unwrap_or(0);
+    Some(Entry { kind: if dir { Kind::Dir } else { Kind::File }, size: if dir { 0 } else { size as u64 }, mtime, mode: 0 })
+}
+
+fn walk(root: &Path, rel: &str, filter: &Filter, links: bool, meter: &Meter, out: &mut Scan) -> Result<()> {
+    meter.check()?;
+    let dir = root.join(rel);
+    let list = match fs::read_dir(&dir) {
+        Ok(l) => l,
+        Err(e) => {
+            out.block(rel, format!("can't be read ({e})"));
+            return Ok(());
+        }
+    };
+    for item in list {
+        let item = match item {
+            Ok(i) => i,
+            Err(e) => {
+                out.block(rel, format!("can't be read completely ({e})"));
+                return Ok(());
+            }
+        };
+        let name = item.file_name();
+        let Some(name) = name.to_str() else {
+            let shown = name.to_string_lossy();
+            out.warnings.push(format!("{}: left out because its name isn't valid UTF-8", join(rel, &shown)));
+            continue;
+        };
+        let path = join(rel, name);
+        meter.seen.fetch_add(1, Ordering::Relaxed);
+        let full = item.path();
+        let entry = fs::symlink_metadata(&full).map_err(anyhow::Error::from).and_then(|m| Ok((m.is_dir(), Entry::from_meta(&full, &m)?)));
+        match entry {
+            Ok((dir, _)) if filter.excluded(&path, dir) => {}
+            Ok((_, Some(e))) if matches!(e.kind, Kind::Link(_)) && !links => {
+                out.block(&path, "links can't be copied to a remote or encrypted folder")
+            }
+            Ok((_, Some(e))) => {
+                let dir = e.is_dir();
+                out.entries.insert(path.clone(), e);
+                if dir {
+                    walk(root, &path, filter, links, meter, out)?;
+                }
+            }
+            Ok((_, None)) => out.block(&path, "isn't a normal file, so it's left out"),
+            Err(e) => out.block(&path, format!("can't be read ({e})")),
+        }
+    }
+    Ok(())
+}
+
+fn join(a: &str, b: &str) -> String {
+    if a.is_empty() { b.to_owned() } else { format!("{a}/{b}") }
+}
+
+/// Copies `path` between sides. Whatever was at the destination must already be dealt with through
+/// `displace`, which is called once the new copy is safely there if possible.
+pub fn copy(
+    (from, path): (&Store, &str),
+    (to, dest): (&Store, &str),
+    entry: &Entry,
+    verify: bool,
+    meter: &Meter,
+    displace: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let rc = match (from, to) {
+        (Store::Local(a), Store::Local(b)) => {
+            let (src, dst) = (a.join(path), b.join(dest));
+            let tmp = dst.with_file_name(tmp_name());
+            let done = (|| {
+                copy_local(&src, &tmp, entry, verify, meter)?;
+                displace()?;
+                Ok(fs::rename(&tmp, &dst)?)
+            })();
+            if done.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            return done;
+        }
+        (Store::Remote { rc, .. }, _) | (_, Store::Remote { rc, .. }) => rc,
+    };
+    meter.check()?;
+    displace()?;
+    // rclone uploads under a temporary name where it can, and checks size and checksum itself.
+    rc.call("operations/copyfile", json!({ "srcFs": from.rclone_fs(), "srcRemote": path, "dstFs": to.rclone_fs(), "dstRemote": dest }))?;
+    meter.bytes.fetch_add(entry.size, Ordering::Relaxed);
+    let there = to.stat(dest)?.context("wasn't there after copying")?;
+    if there.size != entry.size {
+        bail!("has the wrong size after copying");
+    }
+    Ok(())
+}
+
+fn tmp_name() -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    format!("{TMP_PREFIX}{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
+}
+
+fn copy_local(src: &Path, tmp: &Path, entry: &Entry, verify: bool, meter: &Meter) -> Result<()> {
+    if let Kind::Link(target) = &entry.kind {
+        std::os::unix::fs::symlink(target, tmp)?;
+        let time = rustix::fs::Timespec { tv_sec: entry.mtime.div_euclid(1_000_000_000), tv_nsec: entry.mtime.rem_euclid(1_000_000_000) as _ };
+        let times = rustix::fs::Timestamps { last_access: time, last_modification: time };
+        let _ = rustix::fs::utimensat(rustix::fs::CWD, tmp, &times, rustix::fs::AtFlags::SYMLINK_NOFOLLOW);
+        return Ok(());
+    }
+    let nofollow = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
+    let mut input = fs::OpenOptions::new().read(true).custom_flags(nofollow).open(src).context("can't be opened")?;
+    let mut output = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp).context("can't be created at the destination")?;
+    let mut hash = blake3::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0;
+    loop {
+        meter.check()?;
+        let n = match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).context("can't be read"),
+        };
+        output.write_all(&buf[..n]).context("can't be written")?;
+        if verify {
+            hash.update(&buf[..n]);
+        }
+        total += n as u64;
+        meter.bytes.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    let now = Entry::from_meta(src, &input.metadata()?)?.context("has an unexpected file type")?;
+    if total != entry.size || now.size != entry.size || now.mtime != entry.mtime {
+        bail!("changed while it was being copied. The next run will pick it up");
+    }
+    for name in xattr::list(src).into_iter().flatten().filter(|n| n.to_string_lossy().starts_with("user.")) {
+        if let Ok(Some(value)) = xattr::get(src, &name) {
+            let _ = xattr::set(tmp, &name, &value);
+        }
+    }
+    // Set-user-ID and similar bits aren't carried over, because the copy may have another owner.
+    let _ = output.set_permissions(fs::Permissions::from_mode(now.mode & 0o777));
+    let time = SystemTime::UNIX_EPOCH;
+    let offset = Duration::from_nanos(entry.mtime.unsigned_abs());
+    output.set_modified(if entry.mtime >= 0 { time + offset } else { time - offset }).context("can't have its date set")?;
+    if verify {
+        output.sync_all()?;
+        drop(output);
+        if hash_file(tmp, meter)? != hash.finalize() {
+            bail!("doesn't match the original after copying");
+        }
+    }
+    Ok(())
+}
+
+pub fn hash_file(path: &Path, meter: &Meter) -> Result<blake3::Hash> {
+    let mut f = fs::File::open(path)?;
+    let mut hash = blake3::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        meter.check()?;
+        match f.read(&mut buf) {
+            Ok(0) => return Ok(hash.finalize()),
+            Ok(n) => hash.update(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_allow_for_rounding_only() {
+        let t = 1_700_000_000_123_456_789;
+        assert!(same_time(t, t));
+        assert!(same_time(t, 1_700_000_000_000_000_000), "whole seconds");
+        assert!(same_time(t, 1_700_000_000_123_456_700), "NTFS");
+        assert!(!same_time(t, t + 1_500_000_001), "both precise");
+        assert!(!same_time(t, 1_700_000_003_000_000_000));
+    }
+}

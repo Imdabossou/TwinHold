@@ -1,0 +1,365 @@
+//! End-to-end runs on real folders. The rclone ones are skipped where rclone isn't installed.
+
+use super::*;
+use crate::model::Conflict;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+struct Env {
+    t: tempfile::TempDir,
+    dirs: Dirs,
+    p: Profile,
+}
+
+impl Env {
+    fn new(mode: Mode) -> Env {
+        let t = tempfile::tempdir().unwrap();
+        let dirs = Dirs { config: t.path().join("config"), state: t.path().join("state") };
+        let loc = |n: &str| Location { path: t.path().join(n).display().to_string(), mount: None };
+        fs::create_dir(t.path().join("l")).unwrap();
+        fs::create_dir(t.path().join("r")).unwrap();
+        let p = Profile { id: "test".into(), name: "Test".into(), mode, left: loc("l"), right: loc("r"), verify: true, ..Default::default() };
+        Env { t, dirs, p }
+    }
+    fn at(&self, p: &str) -> PathBuf {
+        self.t.path().join(p)
+    }
+    fn put(&self, p: &str, text: &str) {
+        let path = self.at(p);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fn age(&self, p: &str, secs: u64) {
+        fs::File::options()
+            .write(true)
+            .open(self.at(p))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+    fn get(&self, p: &str) -> Option<String> {
+        fs::read_to_string(self.at(p)).ok()
+    }
+    fn run_with(&self, opt: Options) -> Report {
+        run(&self.dirs, &self.p, opt, &Progress::default())
+    }
+    fn ok(&self) -> Report {
+        let r = self.run_with(Options::default());
+        assert_eq!(r.status, Status::Ok, "{r:?}");
+        r
+    }
+    /// Paths on one side, without TwinHold's own folder.
+    fn tree(&self, side: &str) -> Vec<String> {
+        let f = Filter::new(&Profile::default()).unwrap();
+        Store::Local(self.at(side)).scan(&f, true, &Meter::default()).unwrap().entries.into_keys().collect()
+    }
+    fn versions(&self) -> Vec<Version> {
+        versions(&self.dirs, &self.p).unwrap()
+    }
+}
+
+#[test]
+fn backup_copies_everything_then_settles() {
+    let e = Env::new(Mode::Backup);
+    e.put("l/a/b/file.txt", "hello");
+    e.put("l/odd name ü 'x'.txt", "odd");
+    fs::create_dir(e.at("l/empty")).unwrap();
+    std::os::unix::fs::symlink("a/b/file.txt", e.at("l/link")).unwrap();
+    fs::set_permissions(e.at("l/a/b/file.txt"), fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(e.at("l/a/b"), fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(e.ok().copied, 3);
+    assert_eq!(e.tree("l"), e.tree("r"));
+    assert_eq!(fs::metadata(e.at("r/a/b/file.txt")).unwrap().permissions().mode() & 0o777, 0o750);
+    assert_eq!(fs::metadata(e.at("r/a/b")).unwrap().permissions().mode() & 0o777, 0o555);
+    assert_eq!(fs::read_link(e.at("r/link")).unwrap(), PathBuf::from("a/b/file.txt"));
+    let again = e.ok();
+    assert_eq!((again.copied, again.deleted), (0, 0));
+    for s in ["l", "r"] {
+        fs::set_permissions(e.at(s).join("a/b"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn replaced_and_deleted_files_can_be_restored() {
+    let mut e = Env::new(Mode::Mirror);
+    e.p.max_change_percent = 0;
+    e.put("l/d/a.txt", "one");
+    e.put("l/b.txt", "b");
+    e.ok();
+    e.put("l/d/a.txt", "second");
+    fs::remove_file(e.at("l/b.txt")).unwrap();
+    let r = e.ok();
+    assert_eq!((r.copied, r.deleted), (1, 1));
+    assert_eq!(e.tree("r"), ["d", "d/a.txt"]);
+    let v = e.versions();
+    assert_eq!(v.len(), 2);
+    for v in &v {
+        restore_version(&e.dirs, &e.p, v).unwrap();
+    }
+    assert_eq!(e.get("l/d/a.txt").unwrap(), "one");
+    assert_eq!(e.get("l/b.txt").unwrap(), "b");
+    // What the restore replaced is kept as well.
+    assert_eq!(versions_on(&Store::Local(e.at("l")), Side::Left).unwrap().len(), 1);
+}
+
+#[test]
+fn old_versions_are_limited() {
+    let mut e = Env::new(Mode::Backup);
+    e.p.keep_versions = 2;
+    for i in 0..6 {
+        e.put("l/sub/a.txt", &"x".repeat(i + 1));
+        e.ok();
+    }
+    let sizes: Vec<u64> = e.versions().iter().map(|v| v.entry.size).collect();
+    assert_eq!(sizes, [5, 4]);
+    assert_eq!(fs::read_dir(e.at("r/.twinhold/versions")).unwrap().count(), 2, "emptied folders go too");
+}
+
+#[test]
+fn sync_round_trip() {
+    let e = Env::new(Mode::Sync);
+    for f in ["l/one", "l/two", "l/dir/x", "r/three"] {
+        e.put(f, f);
+    }
+    e.ok();
+    assert_eq!(e.tree("l"), e.tree("r"));
+    assert_eq!(e.tree("l").len(), 5);
+    fs::remove_file(e.at("l/one")).unwrap();
+    fs::remove_dir_all(e.at("r/dir")).unwrap();
+    e.put("r/two", "edited on the right");
+    let r = e.ok();
+    assert_eq!((r.copied, r.deleted), (1, 2));
+    assert_eq!(e.tree("l"), ["three", "two"]);
+    assert_eq!(e.tree("r"), ["three", "two"]);
+    assert_eq!(e.get("l/two").unwrap(), "edited on the right");
+    let r = e.ok();
+    assert_eq!((r.copied, r.deleted), (0, 0));
+}
+
+#[test]
+fn sync_conflict_keeps_both_files() {
+    let e = Env::new(Mode::Sync);
+    e.put("l/d/note.txt", "left text");
+    e.put("r/d/note.txt", "right");
+    e.age("r/d/note.txt", 100);
+    e.ok();
+    assert_eq!(e.tree("l"), e.tree("r"));
+    assert_eq!(e.get("r/d/note.txt").unwrap(), "left text");
+    let other = e.tree("l").into_iter().find(|p| p.contains("(conflict ")).unwrap();
+    assert_eq!(e.get(&format!("l/{other}")).unwrap(), "right");
+    assert_eq!(e.ok().copied, 0, "settled");
+    // Both are known now, so a deletion carries over.
+    fs::remove_file(e.at(&format!("l/{other}"))).unwrap();
+    assert_eq!(e.ok().deleted, 1);
+}
+
+#[test]
+fn first_sync_of_identical_files_with_other_dates_is_not_a_conflict() {
+    let e = Env::new(Mode::Sync);
+    e.put("l/a", "same");
+    e.put("r/a", "same");
+    e.age("r/a", 5000);
+    assert_eq!(e.ok().copied, 0);
+    e.put("r/a", "new!");
+    assert_eq!(e.ok().copied, 1);
+    assert_eq!(e.get("l/a").unwrap(), "new!");
+}
+
+#[test]
+fn skipped_conflict_stays_a_conflict() {
+    let mut e = Env::new(Mode::Sync);
+    e.p.conflict = Conflict::Skip;
+    e.put("l/a", "left one");
+    e.put("r/a", "right");
+    for _ in 0..2 {
+        let r = e.run_with(Options::default());
+        assert_eq!((r.status, r.conflicts, r.copied), (Status::Problems, 1, 0));
+    }
+}
+
+#[test]
+fn emptied_source_stops_the_mirror() {
+    let e = Env::new(Mode::Mirror);
+    for i in 0..15 {
+        e.put(&format!("l/f{i}"), "x");
+    }
+    e.ok();
+    fs::remove_dir_all(e.at("l")).unwrap();
+    assert_eq!(e.run_with(Options::default()).status, Status::Failed, "missing source");
+    fs::create_dir(e.at("l")).unwrap();
+    assert_eq!(e.run_with(Options::default()).status, Status::Failed, "empty source");
+    assert_eq!(e.tree("r").len(), 15);
+    let r = e.run_with(Options { force: true, ..Default::default() });
+    assert_eq!((r.status, r.deleted), (Status::Ok, 15));
+    assert_eq!(e.versions().len(), 15);
+}
+
+#[test]
+fn vanished_destination_is_not_recreated() {
+    let e = Env::new(Mode::Sync);
+    e.put("l/a", "x");
+    e.ok();
+    fs::remove_dir_all(e.at("r")).unwrap();
+    assert_eq!(e.run_with(Options::default()).status, Status::Failed);
+    assert!(!e.at("r").exists());
+    assert!(e.get("l/a").is_some());
+}
+
+#[test]
+fn unmounted_drive_stops_the_run() {
+    let mut e = Env::new(Mode::Backup);
+    e.put("l/a", "x");
+    e.p.right.mount = Some(e.at("r"));
+    let r = e.run_with(Options::default());
+    assert!(r.message.contains("isn't mounted"), "{}", r.message);
+    assert!(e.tree("r").is_empty());
+}
+
+#[test]
+fn file_edited_after_the_preview_is_left_alone() {
+    let e = Env::new(Mode::Mirror);
+    e.put("l/a", "new text");
+    e.put("r/a", "old");
+    e.put("r/b", "b");
+    let pre = prepare(&e.dirs, &e.p, false, &Progress::default()).unwrap();
+    e.put("r/a", "edited meanwhile");
+    e.put("r/b", "edited too");
+    let r = run_prepared(&e.dirs, pre, Options { force: true, ..Default::default() }, &Progress::default());
+    assert_eq!((r.status, r.errors.len()), (Status::Problems, 2));
+    assert_eq!(e.get("r/a").unwrap(), "edited meanwhile");
+    assert_eq!(e.get("r/b").unwrap(), "edited too");
+}
+
+#[test]
+fn unreadable_source_folder_protects_its_backup() {
+    let e = Env::new(Mode::Mirror);
+    e.put("l/private/a", "x");
+    e.put("l/b", "x");
+    e.ok();
+    fs::set_permissions(e.at("l/private"), fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read_dir(e.at("l/private")).is_ok();
+    let r = e.run_with(Options::default());
+    fs::set_permissions(e.at("l/private"), fs::Permissions::from_mode(0o755)).unwrap();
+    if !readable {
+        assert_eq!(r.deleted, 0);
+        assert!(!r.warnings.is_empty());
+    }
+    assert!(e.get("r/private/a").is_some());
+}
+
+#[test]
+fn full_restore_brings_back_a_lost_source() {
+    let e = Env::new(Mode::Mirror);
+    e.put("l/d/a", "x");
+    e.put("l/b", "y");
+    e.ok();
+    fs::remove_dir_all(e.at("l")).unwrap();
+    let pre = prepare(&e.dirs, &e.p, true, &Progress::default()).unwrap();
+    assert_eq!(run_prepared(&e.dirs, pre, Options::default(), &Progress::default()).status, Status::Ok);
+    assert_eq!(e.tree("l"), e.tree("r"));
+}
+
+#[test]
+fn hooks_run_and_a_failing_one_stops_the_run() {
+    let mut e = Env::new(Mode::Backup);
+    e.put("l/a", "x");
+    e.p.after = format!("echo $TWINHOLD_STATUS > '{}'", e.at("out").display());
+    e.ok();
+    assert_eq!(e.get("out").unwrap(), "ok\n");
+    e.put("l/b", "x");
+    e.p.before = "echo broken >&2; exit 3".into();
+    let r = e.run_with(Options::default());
+    assert!(r.status == Status::Failed && r.message.contains("broken"), "{r:?}");
+    assert!(e.get("r/b").is_none());
+    assert_eq!(e.get("out").unwrap(), "failed\n");
+}
+
+#[test]
+fn only_one_run_at_a_time() {
+    let e = Env::new(Mode::Backup);
+    let held = lock(&e.dirs, "test").unwrap();
+    assert!(is_running(&e.dirs, "test"));
+    assert!(e.run_with(Options::default()).message.contains("already running"));
+    drop(held);
+    assert!(!is_running(&e.dirs, "test"));
+    e.ok();
+}
+
+#[test]
+fn content_comparison_finds_a_hidden_change() {
+    let mut e = Env::new(Mode::Backup);
+    e.put("l/a", "good");
+    e.ok();
+    let date = fs::metadata(e.at("r/a")).unwrap().modified().unwrap();
+    e.put("r/a", "rot!");
+    fs::File::options().write(true).open(e.at("r/a")).unwrap().set_modified(date).unwrap();
+    assert_eq!(e.ok().copied, 0);
+    e.p.compare_content = true;
+    assert_eq!(e.ok().copied, 1);
+    assert_eq!(e.get("r/a").unwrap(), "good");
+}
+
+#[test]
+fn conflict_names_keep_the_extension() {
+    assert_eq!(conflict_name("a/b.tar", "S"), "a/b (conflict S).tar");
+    assert_eq!(conflict_name(".bashrc", "S"), ".bashrc (conflict S)");
+}
+
+fn have_rclone() -> bool {
+    std::process::Command::new("rclone").arg("version").output().is_ok()
+}
+
+#[test]
+fn encrypted_mirror_versions_and_restore() {
+    if !have_rclone() {
+        return;
+    }
+    let mut e = Env::new(Mode::Mirror);
+    e.p.encrypt = true;
+    e.p.max_change_percent = 0;
+    e.put("l/dir/secret plans.txt", "the plan");
+    e.put("l/b.txt", "b");
+    assert!(e.run_with(Options::default()).message.contains("password"));
+    e.dirs.set_password("test", "hunter2 \"quoted\"").unwrap();
+    assert_eq!(e.ok().copied, 2);
+    let raw = e.tree("r").join("\n");
+    assert!(!raw.contains("secret") && !raw.is_empty(), "{raw}");
+    assert_eq!(e.ok().copied, 0, "settles");
+    e.put("l/dir/secret plans.txt", "a new plan");
+    fs::remove_file(e.at("l/b.txt")).unwrap();
+    let r = e.ok();
+    assert_eq!((r.copied, r.deleted), (1, 1));
+    let v = e.versions();
+    assert_eq!(v.len(), 2);
+    v.iter().for_each(|v| restore_version(&e.dirs, &e.p, v).unwrap());
+    assert_eq!(e.get("l/dir/secret plans.txt").unwrap(), "the plan");
+    assert_eq!(e.get("l/b.txt").unwrap(), "b");
+    let before = e.tree("r");
+    e.dirs.set_password("test", "wrong").unwrap();
+    let r = e.run_with(Options { force: true, ..Default::default() });
+    assert!(r.status == Status::Failed && r.message.contains("password"), "{r:?}");
+    assert_eq!(e.tree("r"), before);
+}
+
+#[test]
+fn remote_sync_through_rclone() {
+    if !have_rclone() {
+        return;
+    }
+    let mut e = Env::new(Mode::Sync);
+    // An on-the-fly alias remote, so the test goes through rclone without any account.
+    e.p.right.path = format!(":alias,remote='{}':", e.at("r").display());
+    e.put("l/d/a.txt", "a");
+    e.put("r/b.txt", "b");
+    e.ok();
+    assert_eq!(e.tree("l"), e.tree("r"));
+    assert_eq!(e.tree("l"), ["b.txt", "d", "d/a.txt"]);
+    e.put("r/d/a.txt", "changed");
+    fs::remove_file(e.at("l/b.txt")).unwrap();
+    let r = e.ok();
+    assert_eq!((r.copied, r.deleted), (1, 1));
+    assert_eq!(e.get("l/d/a.txt").unwrap(), "changed");
+    assert_eq!(e.tree("r"), ["d", "d/a.txt"]);
+    assert_eq!(e.ok().copied, 0);
+}

@@ -1,0 +1,35 @@
+[package]
+name = "twinhold"
+version = "0.1.0"
+edition = "2024"
+description = "Backs up, mirrors and synchronises folders, with a preview before anything changes"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland", "persistence"] }
+egui_extras = "0.37"
+ignore = "0.4"
+opener = "0.9"
+rayon = "1.12"
+rfd = "0.18"
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+xattr = "1"
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
