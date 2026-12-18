@@ -66,7 +66,7 @@ Install `rclone`, then choose **Remotes** and **Add a server or account** beside
 
 ## Mailboxes
 
-Add a **Mailbox (IMAP)** under Remotes and choose it as the source of a backup or mirror. Each message becomes an `.eml` file. The mailbox itself is never changed, so messages can't be put back into it. Use an app password if your provider needs one. Gmail lists every message again under `[Gmail]/All Mail`, so leave that folder out with a pattern if you don't want both.
+Add a **Mailbox (IMAP)** under Remotes and choose it as the source of a backup or mirror. Each message becomes an `.eml` file. The mailbox itself is never changed, so messages can't be put back into it. Use an app password if your provider needs one. Gmail lists every message again under `[Gmail]/All Mail`, so leave that folder out with a pattern if you don't want both. To remove a mailbox, delete its entry from `~/.config/twinhold/mailboxes.json`.
 
 ## Encryption and compression
 
