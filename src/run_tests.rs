@@ -385,3 +385,118 @@ fn remote_sync_through_rclone() {
     assert_eq!(e.tree("r"), ["d", "d/a.txt"]);
     assert_eq!(e.ok().copied, 0);
 }
+
+#[test]
+fn renamed_files_are_moved_not_copied() {
+    for mode in [Mode::Mirror, Mode::Sync] {
+        let e = Env::new(mode);
+        e.put("l/old/a.bin", "some content");
+        e.put("l/keep", "k");
+        e.ok();
+        fs::create_dir(e.at("l/new")).unwrap();
+        fs::rename(e.at("l/old/a.bin"), e.at("l/new/b.bin")).unwrap();
+        fs::remove_dir(e.at("l/old")).unwrap();
+        let r = e.ok();
+        assert_eq!((r.copied, r.deleted, r.moved), (0, 0, 1), "{mode:?}");
+        assert_eq!(e.tree("r"), ["keep", "new", "new/b.bin"]);
+        let r = e.ok();
+        assert!(r.actions.is_empty(), "{r:?}");
+    }
+}
+
+#[test]
+fn fast_backup_trusts_its_memory_but_never_overwrites_surprises() {
+    let mut e = Env::new(Mode::Mirror);
+    (e.p.fast, e.p.max_change_percent) = (true, 0);
+    e.put("l/a", "one");
+    e.put("l/b", "b");
+    e.ok();
+    assert!(prepare(&e.dirs, &e.p, false, &Progress::default()).unwrap().fast.is_some());
+    e.put("l/a", "two!");
+    fs::remove_file(e.at("l/b")).unwrap();
+    let r = e.ok();
+    assert_eq!((r.copied, r.deleted), (1, 1));
+    assert_eq!((e.get("r/a").unwrap().as_str(), e.tree("r").len()), ("two!", 1));
+    // Changed behind its back: left alone and reported, then the next run looks properly.
+    e.put("r/a", "surprise");
+    e.put("l/a", "three");
+    let r = e.run_with(Options::default());
+    assert_eq!((r.status, r.errors.len()), (Status::Problems, 1));
+    assert_eq!(e.get("r/a").unwrap(), "surprise");
+    assert_eq!(e.ok().copied, 1);
+    assert_eq!(e.get("r/a").unwrap(), "three");
+    // A vanished destination is still noticed.
+    fs::remove_dir_all(e.at("r")).unwrap();
+    assert_eq!(e.run_with(Options::default()).status, Status::Failed);
+}
+
+#[test]
+fn check_finds_damage_until_the_file_is_replaced() {
+    let e = Env::new(Mode::Backup);
+    e.put("l/a", "good");
+    e.put("l/b", "fine");
+    e.ok();
+    let check = || check(&e.dirs, &e.p, &Progress::default());
+    assert_eq!(check().status, Status::Ok);
+    let date = fs::metadata(e.at("r/a")).unwrap().modified().unwrap();
+    e.put("r/a", "b@d!");
+    fs::File::options().write(true).open(e.at("r/a")).unwrap().set_modified(date).unwrap();
+    for _ in 0..2 {
+        let r = check();
+        assert_eq!((r.status, r.errors.len()), (Status::Problems, 1), "{r:?}");
+    }
+    e.put("l/a", "newer");
+    e.ok();
+    assert_eq!(check().status, Status::Ok);
+}
+
+#[test]
+fn speed_limit_slows_copies() {
+    let mut e = Env::new(Mode::Backup);
+    e.p.speed_limit = 2000;
+    for i in 0..4 {
+        e.put(&format!("l/{i}"), &"x".repeat(250_000));
+    }
+    let t = std::time::Instant::now();
+    e.ok();
+    assert!(t.elapsed().as_millis() >= 450, "{:?}", t.elapsed());
+}
+
+#[test]
+fn watched_runs_with_nothing_to_do_leave_no_log() {
+    let e = Env::new(Mode::Backup);
+    let opt = Options { watched: true, scheduled: true, ..Default::default() };
+    e.put("l/a", "x");
+    e.run_with(opt);
+    e.run_with(opt);
+    assert_eq!(reports(&e.dirs, "test").len(), 1);
+}
+
+#[test]
+fn compressed_backups_round_trip() {
+    if !have_rclone() {
+        return;
+    }
+    for encrypt in [false, true] {
+        let mut e = Env::new(Mode::Mirror);
+        (e.p.compress, e.p.encrypt, e.p.max_change_percent) = (true, encrypt, 0);
+        e.dirs.set_password("test", "pa\"ss,word:'").unwrap();
+        let text = "the same line again and again\n".repeat(20_000);
+        e.put("l/d/big.txt", &text);
+        e.put("l/small", "s");
+        assert_eq!(e.ok().copied, 2);
+        let stored: u64 = Store::Local(e.at("r")).list("").unwrap().iter().map(|(_, e)| e.size).sum();
+        assert!(stored < text.len() as u64 / 10, "{stored} bytes stored");
+        assert!(e.ok().actions.is_empty(), "settles");
+        e.put("l/d/big.txt", "short now");
+        assert_eq!(e.ok().copied, 1);
+        let v = e.versions();
+        assert_eq!(v.len(), 1, "{v:?}");
+        restore_version(&e.dirs, &e.p, &v[0]).unwrap();
+        assert_eq!(e.get("l/d/big.txt").unwrap(), text);
+        fs::remove_dir_all(e.at("l")).unwrap();
+        let pre = prepare(&e.dirs, &e.p, true, &Progress::default()).unwrap();
+        assert_eq!(run_prepared(&e.dirs, pre, Options::default(), &Progress::default()).status, Status::Ok);
+        assert_eq!(e.get("l/d/big.txt").unwrap(), "short now");
+    }
+}

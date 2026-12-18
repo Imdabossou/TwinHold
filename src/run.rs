@@ -1,7 +1,7 @@
 //! Scans, plans and carries out runs, and restores old versions.
 
 use crate::filter::{Filter, OWN_DIR};
-use crate::model::{Dirs, Location, Mode, Profile, mount_of, write_private};
+use crate::model::{Dirs, Email, Location, Mode, Profile, mount_of, write_private};
 use crate::plan::{self, Action, Item, Side, State, same_meta, within};
 use crate::rclone::Rclone;
 use crate::store::{self, Entry, Kind, Meter, Scan, Store};
@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub const BUSY: &str = "This profile is already running.";
 const WORKERS: usize = 4;
 const KEEP_LOGS: usize = 100;
 const STAMP: &str = "%Y%m%d-%H%M%S-%3f";
@@ -57,6 +58,9 @@ impl Stores {
             Some(path) => Store::Local(path),
             None => Store::Remote { rc: rc.clone(), fs: json!(l.path.trim()) },
         };
+        if p.speed_limit > 0 {
+            rc.call("core/bwlimit", json!({ "rate": format!("{}B", u64::from(p.speed_limit) * 1000) }))?;
+        }
         let right = if p.encrypt {
             let password = dirs
                 .password(&p.id)
@@ -72,6 +76,12 @@ impl Stores {
         } else {
             open(&p.right)
         };
+        // Compression goes on the outside, because encrypted data doesn't compress.
+        let right = match right {
+            Store::Remote { fs, rc } if p.compress => Store::Remote { fs: compressed(&fs), rc },
+            Store::Local(path) if p.compress => Store::Remote { fs: compressed(&json!(path.display().to_string())), rc: rc.clone() },
+            other => other,
+        };
         Ok(Stores { left: open(&p.left), right })
     }
 
@@ -81,6 +91,19 @@ impl Stores {
             Side::Right => &self.right,
         }
     }
+}
+
+/// rclone's compressing layer around another remote.
+fn compressed(under: &serde_json::Value) -> serde_json::Value {
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let remote = match under {
+        serde_json::Value::Object(o) => {
+            let get = |k: &str| o[k].as_str().unwrap_or_default();
+            format!(":crypt,remote={},password={}:", quote(get("remote")), quote(get("password")))
+        }
+        v => v.as_str().unwrap_or_default().to_owned(),
+    };
+    json!({ "type": "compress", "remote": remote, "mode": "zstd", "_root": "" })
 }
 
 fn check_mounted(loc: &Location) -> Result<()> {
@@ -105,6 +128,8 @@ pub struct Prepared {
     pub warnings: Vec<String>,
     pub restore: bool,
     state: State,
+    /// When the destination was last really looked through, if this plan relies on that.
+    fast: Option<i64>,
 }
 
 impl Prepared {
@@ -120,9 +145,37 @@ struct Saved {
     files: State,
 }
 
-/// The encrypted and plain views of one folder are different places.
+/// The encrypted, compressed and plain views of one folder are different places.
 fn right_key(p: &Profile) -> String {
-    if p.encrypt { format!("encrypted {}", p.right.path) } else { p.right.path.clone() }
+    format!("{}{}{}", if p.compress { "compressed " } else { "" }, if p.encrypt { "encrypted " } else { "" }, p.right.path)
+}
+
+/// The destination as the last run left it.
+#[derive(Serialize, Deserialize)]
+struct Fast {
+    key: String,
+    scanned: i64,
+    right: Scan,
+}
+
+/// Fast backups still look through the destination once a week, to notice changes made there.
+const RESCAN_DAYS: i64 = 7;
+
+fn fast_key(p: &Profile) -> String {
+    format!("{}\n{}\n{:?}", ran_key(p), p.exclude, p.mode)
+}
+
+fn load_fast(dirs: &Dirs, p: &Profile, stores: &Stores) -> Option<Fast> {
+    if !p.fast || p.mode == Mode::Sync {
+        return None;
+    }
+    let f: Fast = serde_json::from_slice(&std::fs::read(dirs.fast(&p.id)).ok()?).ok()?;
+    let age = Local::now().timestamp() - f.scanned;
+    let there = match &stores.right {
+        Store::Local(root) => root.is_dir(),
+        Store::Remote { rc, fs } => !store::is_empty(rc, fs).ok()?,
+    };
+    (there && f.key == fast_key(p) && (0..RESCAN_DAYS * 86_400).contains(&age)).then_some(f)
 }
 
 fn ran_key(p: &Profile) -> String {
@@ -146,9 +199,14 @@ pub fn prepare(dirs: &Dirs, p: &Profile, restore: bool, pr: &Progress) -> Result
     let filter = Filter::new(p)?;
     pr.stage("Looking through both folders");
     let links = !p.remote_engine();
+    let remembered = if restore { None } else { load_fast(dirs, p, &stores) };
+    let fast = remembered.as_ref().map(|f| f.scanned);
     let (left, right) = std::thread::scope(|s| {
         let l = s.spawn(|| stores.left.scan(&filter, links, &pr.meter).with_context(|| p.left.path.clone()));
-        let r = stores.right.scan(&filter, links, &pr.meter).with_context(|| p.right.path.clone());
+        let r = match remembered {
+            Some(f) => Ok(f.right),
+            None => stores.right.scan(&filter, links, &pr.meter).with_context(|| p.right.path.clone()),
+        };
         (l.join().unwrap_or_else(|_| Err(anyhow!("The scan failed"))), r)
     });
     let (left, right) = (left?, right?);
@@ -168,14 +226,22 @@ pub fn prepare(dirs: &Dirs, p: &Profile, restore: bool, pr: &Progress) -> Result
 
     let content = compare_contents(p, &stores, &left, &right, pr)?;
     pr.stage("Comparing");
-    let made = plan::make(&plan::Input { profile: p, left: &left, right: &right, state: &state, content: &content, restore }, &filter);
+    let mut made = plan::make(&plan::Input { profile: p, left: &left, right: &right, state: &state, content: &content, restore }, &filter);
+    if let (Store::Local(a), Store::Local(b), true, false) = (&stores.left, &stores.right, p.detect_moves, restore) {
+        plan::find_moves(&mut made.items, &|side, old, new| {
+            let (source, dest) = if side == Side::Right { (a, b) } else { (b, a) };
+            let hash = |p: std::path::PathBuf| store::hash_file(&p, &pr.meter).ok();
+            hash(source.join(new)).is_some_and(|h| hash(dest.join(old)) == Some(h))
+        });
+        pr.meter.check()?;
+    }
     let mut warnings: Vec<String> =
         left.warnings.iter().map(|w| format!("Left: {w}")).chain(right.warnings.iter().map(|w| format!("Right: {w}"))).collect();
     warnings.extend(made.notes);
     if left.no_mtime || right.no_mtime {
         warnings.push("This remote doesn't store file dates, so a change that keeps a file's size won't be noticed.".into());
     }
-    Ok(Prepared { profile: p.clone(), stores, left, right, items: made.items, same: made.same, warnings, restore, state })
+    Ok(Prepared { profile: p.clone(), stores, left, right, items: made.items, same: made.same, warnings, restore, state, fast })
 }
 
 /// Compares what's in the files where the date isn't enough: always if the profile says so, and for
@@ -243,6 +309,7 @@ pub struct Report {
     pub copied: usize,
     pub bytes: u64,
     pub deleted: usize,
+    pub moved: usize,
     pub conflicts: usize,
     pub message: String,
     pub errors: Vec<String>,
@@ -255,12 +322,17 @@ impl Report {
         if !self.message.is_empty() {
             return self.message.clone();
         }
-        let mut s = match (self.copied, self.deleted) {
-            (0, 0) => "Nothing needed changing".to_owned(),
-            (c, 0) => format!("{c} copied ({})", size(self.bytes)),
-            (0, d) => format!("{d} deleted"),
-            (c, d) => format!("{c} copied ({}), {d} deleted", size(self.bytes)),
-        };
+        let mut parts = vec![];
+        if self.copied > 0 {
+            parts.push(format!("{} copied ({})", self.copied, size(self.bytes)));
+        }
+        if self.moved > 0 {
+            parts.push(format!("{} moved", self.moved));
+        }
+        if self.deleted > 0 {
+            parts.push(format!("{} deleted", self.deleted));
+        }
+        let mut s = if parts.is_empty() { "Nothing needed changing".to_owned() } else { parts.join(", ") };
         if self.conflicts > 0 {
             s += &format!(", {} to decide", self.conflicts);
         }
@@ -287,6 +359,8 @@ pub struct Options {
     pub scheduled: bool,
     /// Go ahead even if unusually many files would be replaced or deleted.
     pub force: bool,
+    /// Started by the watcher, which may find there was nothing to do.
+    pub watched: bool,
 }
 
 /// Held for the whole of a run, so a schedule and the window can't run one profile at once.
@@ -302,7 +376,7 @@ fn lock(dirs: &Dirs, id: &str) -> Result<std::fs::File> {
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
     }
-    bail!("This profile is already running.")
+    bail!(BUSY)
 }
 
 pub fn is_running(dirs: &Dirs, id: &str) -> bool {
@@ -357,10 +431,38 @@ fn finish(dirs: &Dirs, p: &Profile, opt: Options, restore: bool, pr: &Progress, 
         }
     }
     report.seconds = (Local::now() - start).num_seconds().max(0) as u64;
-    if let Err(e) = save_report(dirs, &p.id, &report) {
+    let idle = opt.watched && (held.is_err() || report.status == Status::Ok && report.actions.is_empty());
+    if !idle {
+        mail(dirs, p, &mut report);
+    }
+    if !idle && let Err(e) = save_report(dirs, &p.id, &report) {
         report.errors.push(format!("The log couldn't be saved: {e:#}"));
     }
     report
+}
+
+fn mail(dirs: &Dirs, p: &Profile, r: &mut Report) {
+    let wanted = match p.email {
+        Email::Never => false,
+        Email::Problems => r.status != Status::Ok,
+        Email::Always => true,
+    };
+    if !wanted {
+        return;
+    }
+    let mut body = format!("{}\n{} -> {}\n\n{}\n", p.name, p.left.path, p.right.path, r.summary());
+    for (title, list) in [("Problems", &r.errors), ("Warnings", &r.warnings), ("Changes", &r.actions)] {
+        if !list.is_empty() {
+            body += &format!("\n{title}:\n");
+            list.iter().take(500).for_each(|l| body += &format!("  {l}\n"));
+            if list.len() > 500 {
+                body += &format!("  and {} more\n", list.len() - 500);
+            }
+        }
+    }
+    if let Err(e) = crate::mail::send(dirs, &format!("{}: {}", p.name, r.status.label()), &body) {
+        r.warnings.push(format!("The email couldn't be sent: {e:#}"));
+    }
 }
 
 fn hook(p: &Profile, command: &str, after: Option<&Report>, pr: &Progress) -> Result<()> {
@@ -386,6 +488,7 @@ struct Done {
     copied: usize,
     bytes: u64,
     deleted: usize,
+    moved: usize,
     errors: Vec<String>,
     actions: Vec<String>,
 }
@@ -421,6 +524,7 @@ fn execute(dirs: &Dirs, pre: Prepared, opt: Options, pr: &Progress, report: &mut
 
     pr.stage("Copying");
     pr.meter.bytes.store(0, Ordering::Relaxed);
+    pr.meter.limit.store(u64::from(p.speed_limit) * 1000, Ordering::Relaxed);
     let work = |i: &&Item| !matches!(i.action, Action::Skip | Action::Conflict);
     pr.total.store(pre.items.iter().filter(work).count(), Ordering::Relaxed);
     pr.total_bytes.store(pre.items.iter().map(Item::bytes).sum(), Ordering::Relaxed);
@@ -429,7 +533,7 @@ fn execute(dirs: &Dirs, pre: Prepared, opt: Options, pr: &Progress, report: &mut
         pre: &pre,
         stamp: Local::now().format(STAMP).to_string(),
         pr,
-        done: Mutex::new(Done { state: vec![], copied: 0, bytes: 0, deleted: 0, errors: vec![], actions: vec![] }),
+        done: Mutex::new(Done { state: vec![], copied: 0, bytes: 0, deleted: 0, moved: 0, errors: vec![], actions: vec![] }),
     };
     let (dirs_in, files): (Vec<&Item>, Vec<&Item>) = pre.items.iter().filter(work).partition(|i| i.is_dir());
     let is_delete = |i: &&Item| matches!(i.action, Action::Delete(_));
@@ -455,6 +559,9 @@ fn execute(dirs: &Dirs, pre: Prepared, opt: Options, pr: &Progress, report: &mut
             report.errors.push(format!("The drive reported a problem while saving: {e}"));
         }
     }
+    if !pre.restore && !sync {
+        save_fast(dirs, &pre, &done, pr)?;
+    }
     if sync {
         let mut state: State = pre.state.clone();
         let blocked: BTreeSet<String> = pre.left.blocked.union(&pre.right.blocked).cloned().collect();
@@ -474,6 +581,7 @@ fn execute(dirs: &Dirs, pre: Prepared, opt: Options, pr: &Progress, report: &mut
     // Not taken from the last report, or a run that failed for a missing folder would forget it.
     write_private(&dirs.ran(&p.id), ran_key(p).as_bytes())?;
     (report.copied, report.bytes, report.deleted, report.actions) = (done.copied, done.bytes, done.deleted, done.actions);
+    report.moved = done.moved;
     report.errors.extend(done.errors);
     if p.versions && !pr.meter.cancel.load(Ordering::Relaxed) {
         pr.stage("Tidying old versions");
@@ -487,6 +595,28 @@ fn execute(dirs: &Dirs, pre: Prepared, opt: Options, pr: &Progress, report: &mut
         }
     }
     Ok(())
+}
+
+/// Anything short of a clean run forgets the destination, so the next run looks through it again.
+fn save_fast(dirs: &Dirs, pre: &Prepared, done: &Done, pr: &Progress) -> Result<()> {
+    let (p, path) = (&pre.profile, dirs.fast(&pre.profile.id));
+    if !p.fast || !done.errors.is_empty() || pr.meter.cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+    if pre.fast.is_some() && done.state.is_empty() {
+        return Ok(());
+    }
+    let mut right = pre.right.clone();
+    right.missing = false;
+    for (path, now) in &done.state {
+        match now {
+            Some((_, r)) => right.entries.insert(path.clone(), r.clone()),
+            None => right.entries.remove(path),
+        };
+    }
+    let fast = Fast { key: fast_key(p), scanned: pre.fast.unwrap_or_else(|| Local::now().timestamp()), right };
+    write_private(&path, &serde_json::to_vec(&fast)?)
 }
 
 fn check_space(pre: &Prepared) -> Result<()> {
@@ -587,6 +717,19 @@ impl Job<'_> {
                 d.state.push((i.path.clone(), None));
                 d.deleted += usize::from(!i.is_dir());
                 d.actions.push(format!("× {} ({})", i.path, if side == Side::Left { "left" } else { "right" }));
+            }
+            Action::Move(side) => {
+                let store = self.pre.stores.side(side);
+                let (Some(entry), Some(from)) = (i.on(side.other()), &i.from) else { bail!("has nothing to move") };
+                if !store.stat(from)?.is_some_and(|e| same_meta(&e, entry, false)) {
+                    bail!("changed since it was compared, so it was left alone");
+                }
+                store.rename(from, &i.path)?;
+                let mut d = self.done.lock().unwrap();
+                d.state.push((from.clone(), None));
+                d.state.push((i.path.clone(), Some((entry.clone(), entry.clone()))));
+                d.moved += 1;
+                d.actions.push(format!("{} {from} is now {}", if side == Side::Right { "→" } else { "←" }, i.path));
             }
             Action::KeepBoth => {
                 let (Some(l), Some(r)) = (&i.left, &i.right) else { bail!("isn't on both sides") };
@@ -725,6 +868,84 @@ pub fn restore_version(dirs: &Dirs, p: &Profile, v: &Version) -> Result<()> {
         store.rename(&keep, &v.path)?;
     }
     result
+}
+
+/// Reads every file at the destination and compares it with the checksum from last time. A file
+/// whose contents changed while its size and date didn't has been damaged.
+pub fn check(dirs: &Dirs, p: &Profile, pr: &Progress) -> Report {
+    let start = Local::now();
+    let mut report = Report { started: start.timestamp_millis(), ..Default::default() };
+    let mut work = || -> Result<()> {
+        let _held = lock(dirs, &p.id)?;
+        let stores = Stores::open(dirs, p)?;
+        let Store::Local(root) = &stores.right else { bail!("Only unencrypted, uncompressed folders on this computer can be checked.") };
+        pr.stage("Reading every file");
+        let scan = stores.right.scan(&Filter::new(p)?, true, &pr.meter)?;
+        if scan.missing {
+            bail!("{} doesn't exist.", p.right.path);
+        }
+        let path = dirs.hashes(&p.id);
+        let old: BTreeMap<String, (u64, i64, String)> = match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
+            Err(_) => BTreeMap::new(),
+        };
+        let files: Vec<(&String, &Entry)> = scan.entries.iter().filter(|(_, e)| e.kind == Kind::File).collect();
+        pr.total.store(files.len(), Ordering::Relaxed);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(WORKERS).build()?;
+        let hashed: Vec<_> = pool.install(|| {
+            files
+                .par_iter()
+                .map(|(path, e)| {
+                    let h = store::hash_file(&root.join(path), &pr.meter);
+                    pr.done.fetch_add(1, Ordering::Relaxed);
+                    ((*path).clone(), *e, h)
+                })
+                .collect()
+        });
+        pr.meter.check()?;
+        let (mut now, mut fresh) = (BTreeMap::new(), 0);
+        report.warnings = scan.warnings;
+        for (path, e, h) in hashed {
+            let h = match h {
+                Ok(h) => h.to_hex().to_string(),
+                Err(err) => {
+                    report.errors.push(format!("{path}: can't be read ({err:#})"));
+                    continue;
+                }
+            };
+            match old.get(&path) {
+                Some(o) if (o.0, o.1) == (e.size, e.mtime) && o.2 != h => {
+                    report.errors.push(format!("{path}: is damaged. Its contents changed, but its size and date didn't"));
+                    // Keep the good checksum, so it's reported until the file is replaced.
+                    now.insert(path, o.clone());
+                    continue;
+                }
+                Some(o) if (o.0, o.1) == (e.size, e.mtime) => {}
+                _ => fresh += 1,
+            }
+            now.insert(path, (e.size, e.mtime, h));
+        }
+        write_private(&path, &serde_json::to_vec(&now)?)?;
+        let problems = report.errors.len();
+        report.message = format!("Checked {} files: {problems} with problems, {fresh} new or changed since the last check", files.len());
+        Ok(())
+    };
+    let result = work();
+    report.status = match result {
+        _ if pr.meter.cancel.load(Ordering::Relaxed) => Status::Stopped,
+        Ok(()) if report.errors.is_empty() => Status::Ok,
+        Ok(()) => Status::Problems,
+        Err(e) => {
+            report.message = format!("{e:#}");
+            Status::Failed
+        }
+    };
+    if report.status == Status::Stopped {
+        report.message = "Stopped before it finished".into();
+    }
+    report.seconds = (Local::now() - start).num_seconds().max(0) as u64;
+    let _ = save_report(dirs, &p.id, &report);
+    report
 }
 
 /// Removes versions beyond the profile's limits. Only touches folders with TwinHold's own names.

@@ -25,6 +25,8 @@ pub enum Action {
     /// Copy to this side, replacing what's there.
     Copy(Side),
     Delete(Side),
+    /// The file is already on this side under another name, in `Item::from`.
+    Move(Side),
     KeepBoth,
     /// Needs the user's decision. Nothing happens until then.
     Conflict,
@@ -40,6 +42,7 @@ pub struct Item {
     /// What the plan chose, so a changed decision can be undone.
     pub planned: Action,
     pub why: &'static str,
+    pub from: Option<String>,
 }
 
 impl Item {
@@ -101,6 +104,42 @@ pub fn same_meta(a: &Entry, b: &Entry, no_mtime: bool) -> bool {
     }
 }
 
+/// Finds files that were only moved or renamed: one that has gone from a side, and an identical
+/// one about to be copied there. `identical` compares contents: (side, old path, new path).
+pub fn find_moves(items: &mut Vec<Item>, identical: &dyn Fn(Side, &str, &str) -> bool) {
+    type Key = (u64, i64);
+    for side in [Side::Left, Side::Right] {
+        let key = |e: &Entry| (e.kind == Kind::File && e.size > 0).then_some((e.size, e.mtime / 1_000_000_000));
+        // More than one candidate either way is ambiguous, so those are copied as usual.
+        let index = |f: &dyn Fn(&Item) -> Option<Key>| {
+            let mut map: BTreeMap<Key, Option<usize>> = BTreeMap::new();
+            for (n, i) in items.iter().enumerate() {
+                if let Some(k) = f(i) {
+                    map.entry(k).and_modify(|v| *v = None).or_insert(Some(n));
+                }
+            }
+            map
+        };
+        let gone = index(&|i| if i.action == Action::Delete(side) { key(i.on(side)?) } else { None });
+        let new = index(&|i| if i.action == Action::Copy(side) && i.on(side).is_none() { key(i.on(side.other())?) } else { None });
+        let mut drop = HashSet::new();
+        for (k, new) in new {
+            let (Some(new), Some(Some(old))) = (new, gone.get(&k)) else { continue };
+            let (from, to) = (items[*old].path.clone(), items[new].path.clone());
+            if identical(side, &from, &to) {
+                let i = &mut items[new];
+                (i.action, i.planned, i.why, i.from) = (Action::Move(side), Action::Move(side), "Moved or renamed", Some(from));
+                drop.insert(*old);
+            }
+        }
+        let mut n = 0;
+        items.retain(|_| {
+            n += 1;
+            !drop.contains(&(n - 1))
+        });
+    }
+}
+
 pub fn within(path: &str, set: &BTreeSet<String>) -> bool {
     !set.is_empty() && (set.contains("") || set.contains(path) || path.match_indices('/').any(|(i, _)| set.contains(&path[..i])))
 }
@@ -157,7 +196,7 @@ pub fn make(inp: &Input, filter: &Filter) -> Plan {
 }
 
 fn push(plan: &mut Plan, path: &str, l: Option<&Entry>, r: Option<&Entry>, action: Action, why: &'static str) {
-    plan.items.push(Item { path: path.to_owned(), left: l.cloned(), right: r.cloned(), action, planned: action, why });
+    plan.items.push(Item { path: path.to_owned(), left: l.cloned(), right: r.cloned(), action, planned: action, why, from: None });
 }
 
 /// An empty reason means there's nothing to do.
@@ -278,7 +317,7 @@ mod tests {
     fn st(e: &[(&str, Entry)]) -> State {
         e.iter().map(|(p, e)| ((*p).to_owned(), (e.clone(), e.clone()))).collect()
     }
-    use Action::{Copy, Delete, KeepBoth};
+    use Action::{Copy, Delete, KeepBoth, Move};
     use Side::*;
 
     #[test]
@@ -319,6 +358,22 @@ mod tests {
         assert_eq!(s["dir/kept"], Copy(Right));
         assert_eq!(s["dir/gone"], Delete(Left));
         assert_eq!(s["dir"], Copy(Right), "the folder comes back for the kept file");
+    }
+
+    #[test]
+    fn renames_are_moves_only_when_certain() {
+        let (l, r) = (scan(&[("b", f(5, 0)), ("x1", f(9, 0)), ("x2", f(9, 0))]), scan(&[("a", f(5, 0)), ("x", f(9, 0))]));
+        let prof = p(Mode::Mirror);
+        let filter = Filter::new(&prof).unwrap();
+        let items =
+            || make(&Input { profile: &prof, left: &l, right: &r, state: &State::new(), content: &BTreeMap::new(), restore: false }, &filter).items;
+        let mut v = items();
+        find_moves(&mut v, &|_, _, _| true);
+        let got: Vec<_> = v.iter().map(|i| (i.path.as_str(), i.action, i.from.as_deref())).collect();
+        assert_eq!(got, [("b", Move(Right), Some("a")), ("x", Delete(Right), None), ("x1", Copy(Right), None), ("x2", Copy(Right), None)]);
+        let mut v = items();
+        find_moves(&mut v, &|_, _, _| false);
+        assert_eq!(v.len(), 5);
     }
 
     #[test]

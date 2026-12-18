@@ -28,6 +28,11 @@ impl Filter {
         name == OWN_DIR || name.starts_with(TMP_PREFIX) || is_rclone_partial(name) || self.rules.matched(path, dir).is_ignore()
     }
 
+    /// For a single path, such as one the watcher reports.
+    pub fn ignores(&self, path: &str) -> bool {
+        self.excluded_deep(path, false)
+    }
+
     /// For a flat listing, where an excluded parent may not have been seen.
     pub fn excluded_deep(&self, path: &str, dir: bool) -> bool {
         self.excluded(path, dir) || path.match_indices('/').any(|(i, _)| self.excluded(&path[..i], true))

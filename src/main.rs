@@ -1,5 +1,6 @@
 mod app;
 mod filter;
+mod mail;
 mod model;
 mod notify;
 mod plan;
@@ -9,6 +10,7 @@ mod schedule;
 mod store;
 mod system_accent;
 mod theme;
+mod watch;
 
 use model::{Dirs, Profile};
 use plan::{Action, Side};
@@ -26,6 +28,7 @@ Usage:
   twinhold run <profile>            run a profile
   twinhold run --all                run every profile, one after the other
   twinhold run --group <name>       run every profile in a group
+  twinhold check <profile>          look for damaged files at the destination
 
 Options for run:
   --force    go ahead even if unusually many files would be replaced or deleted
@@ -48,6 +51,13 @@ fn main() -> ExitCode {
         }
         ["list"] => Ok(list(&dirs)),
         ["preview", key] => preview(&dirs, key),
+        ["check", key] => dirs.find(key).map(|p| {
+            let r = run::check(&dirs, &p, &Progress::default());
+            print_report(&p, &r);
+            exit_code(r.status)
+        }),
+        // Started by systemd for profiles that run on changes, drives or login.
+        ["watch"] => watch::run(&dirs).map(|()| 0),
         ["run", rest @ ..] => run_command(&dirs, rest),
         [] => return app::run(&args),
         [first, ..] if first.starts_with("--") => return app::run(&args),
@@ -91,12 +101,14 @@ fn preview(dirs: &Dirs, key: &str) -> anyhow::Result<u8> {
         let mark = match i.action {
             Action::Copy(Side::Right) => "→",
             Action::Copy(Side::Left) => "←",
+            Action::Move(_) => "⇒",
             Action::Delete(_) => "×",
             Action::KeepBoth => "↔",
             Action::Conflict => "?",
             Action::Skip => "-",
         };
-        out(&format!("{mark} {}  ({})", i.path, i.why));
+        let from = i.from.as_ref().map(|f| format!(", was {f}")).unwrap_or_default();
+        out(&format!("{mark} {}  ({}{from})", i.path, i.why));
     }
     pre.warnings.iter().for_each(|w| eprintln!("Warning: {w}"));
     if let Some(a) = pre.alarm() {
@@ -114,6 +126,7 @@ fn run_command(dirs: &Dirs, args: &[&str]) -> anyhow::Result<u8> {
         match *a {
             "--force" => opt.force = true,
             "--scheduled" => opt.scheduled = true,
+            "--watched" => (opt.scheduled, opt.watched) = (true, true),
             a => rest.push(a),
         }
     }
@@ -135,16 +148,23 @@ fn run_command(dirs: &Dirs, args: &[&str]) -> anyhow::Result<u8> {
     for p in &chosen {
         let r = run::run(dirs, p, opt, &Progress::default());
         print_report(p, &r);
-        if opt.scheduled {
+        if opt.scheduled && !(opt.watched && r.message == run::BUSY) {
             announce(p, &r);
         }
-        worst = match (r.status, worst) {
-            (Status::Failed | Status::Stopped, _) | (_, 1) => 1,
-            (Status::Problems, _) => 2,
-            (Status::Ok, w) => w,
+        worst = match (exit_code(r.status), worst) {
+            (1, _) | (_, 1) => 1,
+            (a, b) => a.max(b),
         };
     }
     Ok(worst)
+}
+
+fn exit_code(s: Status) -> u8 {
+    match s {
+        Status::Ok => 0,
+        Status::Failed | Status::Stopped => 1,
+        Status::Problems => 2,
+    }
 }
 
 fn print_report(p: &Profile, r: &Report) {

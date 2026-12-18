@@ -133,6 +133,26 @@ pub fn is_remote(path: &str) -> bool {
         || !path.starts_with(['/', '~', '.']) && path.split_once(':').is_some_and(|(name, _)| !name.is_empty() && !name.contains('/'))
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Email {
+    #[default]
+    Never,
+    Problems,
+    Always,
+}
+
+impl Email {
+    pub const ALL: [Email; 3] = [Email::Never, Email::Problems, Email::Always];
+    pub fn label(self) -> &'static str {
+        match self {
+            Email::Never => "Never",
+            Email::Problems => "When something goes wrong",
+            Email::Always => "After every run",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Profile {
@@ -163,6 +183,20 @@ pub struct Profile {
     pub before: String,
     pub after: String,
     pub notify_success: bool,
+    /// Run once files have stopped changing for `change_delay` seconds.
+    pub on_change: bool,
+    pub change_delay: u32,
+    /// Run when the drive either side is on gets connected.
+    pub on_mount: bool,
+    pub on_login: bool,
+    pub compress: bool,
+    /// kB per second, 0 for no limit.
+    pub speed_limit: u32,
+    /// Remember what the destination holds instead of looking through it on every run.
+    pub fast: bool,
+    /// Move files at the destination that were moved or renamed at the source.
+    pub detect_moves: bool,
+    pub email: Email,
 }
 
 impl Default for Profile {
@@ -188,6 +222,15 @@ impl Default for Profile {
             before: String::new(),
             after: String::new(),
             notify_success: false,
+            on_change: false,
+            change_delay: 10,
+            on_mount: false,
+            on_login: false,
+            compress: false,
+            speed_limit: 0,
+            fast: false,
+            detect_moves: true,
+            email: Email::Never,
         }
     }
 }
@@ -226,9 +269,14 @@ impl Profile {
         Ok(())
     }
 
+    /// Whether the background watcher has anything to do for this profile.
+    pub fn watched(&self) -> bool {
+        self.on_change || self.on_mount || self.on_login
+    }
+
     /// Whether either side goes through rclone.
     pub fn remote_engine(&self) -> bool {
-        self.left.is_remote() || self.right.is_remote() || self.encrypt
+        self.left.is_remote() || self.right.is_remote() || self.encrypt || self.compress
     }
 }
 
@@ -278,6 +326,14 @@ impl Dirs {
     }
     pub fn sync_state(&self, id: &str) -> PathBuf {
         self.state.join("sync").join(format!("{id}.json"))
+    }
+    /// What the destination held after the last run, for fast backups.
+    pub fn fast(&self, id: &str) -> PathBuf {
+        self.state.join("fast").join(format!("{id}.json"))
+    }
+    /// Checksums for noticing files that go bad.
+    pub fn hashes(&self, id: &str) -> PathBuf {
+        self.state.join("hashes").join(format!("{id}.json"))
     }
     /// Which two folders this profile last ran on successfully.
     pub fn ran(&self, id: &str) -> PathBuf {
@@ -344,7 +400,9 @@ impl Dirs {
         std::fs::remove_file(self.profile_path(id))?;
         let _ = std::fs::remove_file(self.secret_path(id));
         let _ = std::fs::remove_file(self.sync_state(id));
-        let _ = std::fs::remove_file(self.ran(id));
+        for file in [self.ran(id), self.fast(id), self.hashes(id)] {
+            let _ = std::fs::remove_file(file);
+        }
         let _ = std::fs::remove_dir_all(self.logs(id));
         Ok(())
     }

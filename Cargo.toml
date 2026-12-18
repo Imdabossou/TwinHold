@@ -13,6 +13,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland", "persistence"] }
 egui_extras = "0.37"
 ignore = "0.4"
+lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "rustls", "ring", "rustls-native-certs"] }
+notify = "9"
 opener = "0.9"
 rayon = "1.12"
 rfd = "0.18"

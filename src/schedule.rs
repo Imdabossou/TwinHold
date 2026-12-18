@@ -45,13 +45,50 @@ pub fn remove(id: &str) -> Result<()> {
     stopped
 }
 
+/// `_` can't appear in a profile's id, so this never clashes with one.
+const WATCHER: &str = "twinhold_watch.service";
+
+/// Runs the background watcher for as long as a profile needs it.
+pub fn apply_watcher(profiles: &[Profile]) -> Result<()> {
+    let path = unit_dir().join(WATCHER);
+    if !profiles.iter().any(Profile::watched) {
+        if path.exists() {
+            let stopped = systemctl(&["disable", "--now", WATCHER]);
+            std::fs::remove_file(&path)?;
+            systemctl(&["daemon-reload"])?;
+            return stopped;
+        }
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    let unit = format!(
+        "# Written by TwinHold. Changes are overwritten.\n[Unit]\nDescription=TwinHold: run profiles on changes, drives and login\n\n\
+         [Service]\nExecStart=\"{}\" watch\nRestart=on-failure\nRestartSec=10\nNice=10\n\n[Install]\nWantedBy=default.target\n",
+        quoted(exe.to_str().context("TwinHold's own path isn't valid UTF-8")?)
+    );
+    if std::fs::read_to_string(&path).is_ok_and(|old| old == unit) {
+        // It follows changes to profiles by itself.
+        return systemctl(&["start", WATCHER]);
+    }
+    std::fs::create_dir_all(unit_dir())?;
+    std::fs::write(&path, unit)?;
+    crate::watch::mark_login();
+    systemctl(&["daemon-reload"])?;
+    systemctl(&["enable", WATCHER])?;
+    systemctl(&["restart", WATCHER])
+}
+
+fn quoted(exe: &str) -> String {
+    plain(exe).replace('\\', "\\\\").replace('"', "\\\"").replace('$', "$$")
+}
+
 /// Unit files treat % and line breaks specially, and names are free text.
 fn plain(s: &str) -> String {
     s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().replace('%', "%%")
 }
 
 fn service(p: &Profile, exe: &str) -> String {
-    let exe = plain(exe).replace('\\', "\\\\").replace('"', "\\\"").replace('$', "$$");
+    let exe = quoted(exe);
     format!(
         "# Written by TwinHold. Changes are overwritten.\n[Unit]\nDescription=TwinHold: {}\n\n[Service]\nType=oneshot\nExecStart=\"{exe}\" run {} --scheduled\n\
          # 2 means it finished but some files need attention, which the log covers.\nSuccessExitStatus=2\nNice=10\nIOSchedulingClass=idle\n",

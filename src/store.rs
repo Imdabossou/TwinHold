@@ -61,7 +61,7 @@ pub fn same_time(a: i64, b: i64) -> bool {
     diff < 1_000 || diff <= 2_000_000_000 && (a % 1_000_000 == 0 || b % 1_000_000 == 0)
 }
 
-#[derive(Default, Debug)]
+#[derive(Serialize, Deserialize, Default, Debug, Clone)]
 pub struct Scan {
     pub entries: BTreeMap<String, Entry>,
     /// Paths that exist but couldn't be read or can't be handled. Nothing at or below them is
@@ -95,9 +95,30 @@ pub struct Meter {
     pub cancel: AtomicBool,
     pub bytes: AtomicU64,
     pub seen: AtomicU64,
+    /// Bytes per second for local copies, 0 for no limit.
+    pub limit: AtomicU64,
+    began: std::sync::OnceLock<std::time::Instant>,
 }
 
 impl Meter {
+    /// Counts copied bytes, waiting if they went faster than the limit.
+    fn copied(&self, n: u64) -> Result<()> {
+        let began = self.began.get_or_init(std::time::Instant::now);
+        let total = self.bytes.fetch_add(n, Ordering::Relaxed) + n;
+        let limit = self.limit.load(Ordering::Relaxed);
+        if limit == 0 {
+            return Ok(());
+        }
+        loop {
+            let ahead = total as f64 / limit as f64 - began.elapsed().as_secs_f64();
+            if ahead <= 0.0 {
+                return Ok(());
+            }
+            self.check()?;
+            std::thread::sleep(Duration::from_secs_f64(ahead.min(0.25)));
+        }
+    }
+
     pub fn check(&self) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) { Err(anyhow!("Stopped")) } else { Ok(()) }
     }
@@ -448,7 +469,7 @@ fn copy_local(src: &Path, tmp: &Path, entry: &Entry, verify: bool, meter: &Meter
             hash.update(&buf[..n]);
         }
         total += n as u64;
-        meter.bytes.fetch_add(n as u64, Ordering::Relaxed);
+        meter.copied(n as u64)?;
     }
     let now = Entry::from_meta(src, &input.metadata()?)?.context("has an unexpected file type")?;
     if total != entry.size || now.size != entry.size || now.mtime != entry.mtime {
