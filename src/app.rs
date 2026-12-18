@@ -1,12 +1,13 @@
 //! The window: profiles on the left; changes, old versions and history for the chosen one.
 
+use crate::computers::{self, Computer, Summary};
 use crate::mail;
-use crate::model::{Conflict, DAYS, Dirs, Email, Mode, Profile, Schedule};
+use crate::model::{Conflict, DAYS, Dirs, Email, Mode, Power, Profile, Schedule};
 use crate::plan::{Action, Item, Side};
 use crate::run::{self, Options, Prepared, Progress, Report, Status, Version, size};
 use crate::store::{Entry, Kind};
 use crate::theme::{self, Tone, card, palette, tone};
-use crate::{compare, rclone, remotes, schedule};
+use crate::{compare, conditions, mailbox, rclone, remotes, schedule};
 use chrono::{Local, TimeZone};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, vec2};
 use egui_extras::{Column, TableBuilder};
@@ -66,6 +67,19 @@ enum Outcome {
     Mailed(anyhow::Result<()>),
     Compared(String, anyhow::Result<Vec<compare::Row>>),
     RemoteAdded(String, anyhow::Result<()>),
+    Computers(Vec<(String, anyhow::Result<Vec<Summary>>)>),
+    /// Something done on another computer, and what to say about it.
+    Elsewhere(anyhow::Result<String>),
+}
+
+#[derive(Default)]
+struct ComputersView {
+    all: Vec<Computer>,
+    /// What each one answered, by host.
+    found: HashMap<String, Result<Vec<Summary>, String>>,
+    host: String,
+    command: String,
+    message: (String, bool),
 }
 
 struct RemoteForm {
@@ -108,6 +122,8 @@ enum Ask {
     Alarm(String),
     DeleteProfile,
     RestoreVersion(Box<Version>),
+    /// Replacing a profile on another computer.
+    Send(Computer),
 }
 
 pub struct App {
@@ -133,6 +149,10 @@ pub struct App {
     mail: Option<MailForm>,
     remote: Option<RemoteForm>,
     compared: Option<(String, Vec<compare::Row>)>,
+    computers: Option<ComputersView>,
+    /// A file being chosen to import from (true) or export to.
+    file: Option<(bool, Picked)>,
+    mailboxes: Vec<String>,
     message: (String, bool),
     remotes: Option<Vec<String>>,
     closing: bool,
@@ -168,6 +188,9 @@ impl App {
             mail: None,
             remote: None,
             compared: None,
+            computers: None,
+            file: None,
+            mailboxes: vec![],
             message: (String::new(), false),
             remotes: rclone::remotes(),
             closing: false,
@@ -317,12 +340,27 @@ impl App {
             Outcome::RemoteAdded(name, Ok(())) => {
                 self.remote = None;
                 self.remotes = rclone::remotes();
+                self.mailboxes = self.mailbox_paths();
                 self.message = (format!("Added {name}. Choose it under Remotes."), false);
             }
             Outcome::RemoteAdded(_, Err(e)) => match &mut self.remote {
                 Some(f) => (f.error, f.busy) = (format!("{e:#}"), false),
                 None => self.message = (format!("{e:#}"), true),
             },
+            Outcome::Computers(all) => {
+                if let Some(v) = &mut self.computers {
+                    v.found.extend(all.into_iter().map(|(host, r)| (host, r.map_err(|e| format!("{e:#}")))));
+                }
+            }
+            Outcome::Elsewhere(result) => {
+                let bad = result.is_err();
+                let message = (result.unwrap_or_else(|e| format!("{e:#}")), bad);
+                match &mut self.computers {
+                    Some(v) => v.message = message,
+                    None => self.message = message,
+                }
+                self.ask_computers(ctx);
+            }
             Outcome::Mailed(Ok(())) => self.message = ("The test email was sent.".into(), false),
             Outcome::Mailed(Err(e)) => self.message = (format!("The test email failed: {e:#}"), true),
             Outcome::Restored(Err(e), path) => self.message = (format!("Couldn't restore {path}: {e:#}"), true),
@@ -333,8 +371,72 @@ impl App {
         self.profiles.iter().find(|p| p.id == id).map_or(id, |p| &p.name)
     }
 
+    fn mailbox_paths(&self) -> Vec<String> {
+        mailbox::load(&self.dirs).into_keys().map(|n| format!("{}{n}", mailbox::PREFIX)).collect()
+    }
+
+    fn ask_computers(&mut self, ctx: &egui::Context) {
+        let Some(v) = &self.computers else { return };
+        if v.all.is_empty() || self.job.is_some() {
+            return;
+        }
+        let all = v.all.clone();
+        self.start(ctx, "Other computers", true, move |pr| {
+            std::thread::scope(|s| {
+                let asked: Vec<_> = all.iter().map(|c| s.spawn(|| (c.host.clone(), computers::profiles(c, &pr.meter)))).collect();
+                Outcome::Computers(asked.into_iter().filter_map(|t| t.join().ok()).collect())
+            })
+        });
+    }
+
+    fn send_profile(&mut self, ctx: &egui::Context, to: Computer) {
+        let Some(p) = self.current().cloned() else { return };
+        self.start(ctx, &to.host.clone(), true, move |pr| {
+            let sent = Dirs::export(std::slice::from_ref(&p)).and_then(|text| computers::send(&to, &text, &pr.meter));
+            Outcome::Elsewhere(sent.map(|()| format!("{} is on {} now. Passwords aren't sent along.", p.name, to.host)))
+        });
+    }
+
+    /// Imports or exports once the system's file dialog has closed.
+    fn poll_file(&mut self) {
+        let Some((import, slot)) = &self.file else { return };
+        let Some(chosen) = slot.lock().unwrap().take() else { return };
+        let import = *import;
+        self.file = None;
+        let Some(path) = chosen else { return };
+        let done = if import {
+            std::fs::read_to_string(&path).map_err(Into::into).and_then(|t| self.dirs.import(&t, false, false)).map(|new| {
+                let commands = new.iter().any(|p| !(p.before.is_empty() && p.after.is_empty() && p.password_command.is_empty()));
+                let look = if commands { " Some start commands, so read those first." } else { "" };
+                format!("Added {} profiles. Their automatic runs are off until you turn them on.{look}", new.len())
+            })
+        } else {
+            let text = Dirs::export(&self.profiles);
+            text.and_then(|t| crate::model::write_private(&path, t.as_bytes()))
+                .map(|()| format!("Exported {} profiles, without passwords", self.profiles.len()))
+        };
+        self.message = match done {
+            Ok(m) => (m, false),
+            Err(e) => (format!("{e:#}"), true),
+        };
+        self.reload();
+    }
+
+    fn pick_file(&mut self, ctx: &egui::Context, import: bool) {
+        let slot: Picked = Arc::default();
+        self.file = Some((import, slot.clone()));
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let d = rfd::FileDialog::new().add_filter("TwinHold profiles", &["json"]);
+            let chosen = if import { d.pick_file() } else { d.set_file_name("twinhold-profiles.json").save_file() };
+            *slot.lock().unwrap() = Some(chosen);
+            ctx.request_repaint();
+        });
+    }
+
     fn edit(&mut self, profile: Profile) {
         self.remotes = rclone::remotes();
+        self.mailboxes = self.mailbox_paths();
         let has_password = !profile.id.is_empty() && self.dirs.password(&profile.id).is_some();
         self.editor = Some(Editor {
             profile,
@@ -349,7 +451,7 @@ impl App {
 
     fn save_editor(&mut self) {
         let Some(ed) = &mut self.editor else { return };
-        if ed.profile.encrypt {
+        if ed.profile.encrypt && ed.profile.password_command.trim().is_empty() {
             if ed.password != ed.again {
                 ed.error = "The two passwords are different.".into();
                 return;
@@ -418,6 +520,7 @@ impl eframe::App for App {
             self.closing = true;
         }
         self.poll(&ctx);
+        self.poll_file();
 
         let pal = palette(ui);
         let frame = |x, y| egui::Frame::new().fill(pal.card).inner_margin(egui::Margin::symmetric(x, y)).stroke(Stroke::new(1.0, pal.card_stroke));
@@ -438,10 +541,11 @@ impl eframe::App for App {
                 self.welcome(ui);
             }
         });
-        self.dialogs(&ctx);
         self.mail_dialog(&ctx);
         self.remote_dialog(&ctx);
         self.compare_dialog(&ctx);
+        self.computers_dialog(&ctx);
+        self.dialogs(&ctx);
     }
 }
 
@@ -470,9 +574,24 @@ impl App {
         let mut choose = None;
         egui::Panel::bottom("profile-buttons").frame(egui::Frame::new()).show_separator_line(false).exact_size(72.0).show(ui, |ui| {
             let row = vec2(ui.available_width(), 30.0);
-            if ui.add_sized(row, egui::Button::new("Email settings…")).clicked() {
-                self.mail = Some(MailForm { settings: mail::load(&self.dirs), password: String::new(), error: String::new() });
-            }
+            let (free, ctx) = (self.editor.is_none() && self.file.is_none(), ui.ctx().clone());
+            ui.allocate_ui_with_layout(row, Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
+                egui::containers::menu::MenuButton::from_button(egui::Button::new("More…").min_size(row)).ui(ui, |ui| {
+                    if ui.button("Email settings…").clicked() {
+                        self.mail = Some(MailForm { settings: mail::load(&self.dirs), password: String::new(), error: String::new() });
+                    }
+                    if ui.add_enabled(free, egui::Button::new("Other computers…")).clicked() {
+                        self.computers = Some(ComputersView { all: computers::load(&self.dirs), ..Default::default() });
+                        self.ask_computers(&ctx);
+                    }
+                    if ui.add_enabled(free, egui::Button::new("Import profiles…")).clicked() {
+                        self.pick_file(&ctx, true);
+                    }
+                    if ui.add_enabled(free && !self.profiles.is_empty(), egui::Button::new("Export profiles…")).clicked() {
+                        self.pick_file(&ctx, false);
+                    }
+                });
+            });
             ui.add_space(2.0);
             ui.columns(2, |c| {
                 let full = vec2(c[0].available_width(), 30.0);
@@ -625,6 +744,9 @@ impl App {
         if p.on_login {
             facts.push("Runs at login".into());
         }
+        if p.waits_for_program() {
+            facts.push(format!("Runs with {}", p.program.trim()));
+        }
         ui.label(RichText::new(facts.join("  ·  ")).weak());
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -662,7 +784,8 @@ impl App {
             });
         }
         if pre.items.is_empty() {
-            return centred(ui, "Both sides match. There's nothing to do.");
+            let archive = "Nothing has changed since the newest archive, so there's no need for another.";
+            return centred(ui, if p.mode == Mode::Archive { archive } else { "Both sides match. There's nothing to do." });
         }
         let needle = self.search.to_lowercase();
         let rows: Vec<usize> = (0..pre.items.len()).filter(|&i| needle.is_empty() || pre.items[i].path.to_lowercase().contains(&needle)).collect();
@@ -743,11 +866,16 @@ impl App {
     fn versions_view(&mut self, ui: &mut egui::Ui, p: &Profile, idle: bool) {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            if ui.add_enabled(idle, wide("Load list")).clicked() {
+            let folder = p.mode != Mode::Archive;
+            if ui.add_enabled(idle && folder, wide("Load list")).clicked() {
                 self.load_versions(&ctx);
             }
             let tip = "Preview copying the whole backup to the source, for example onto a new computer";
-            if ui.add_enabled(idle && p.mode != Mode::Sync, egui::Button::new("Restore everything…")).on_hover_text(tip).clicked() {
+            if ui
+                .add_enabled(idle && folder && p.mode != Mode::Sync && !p.left.is_mailbox(), egui::Button::new("Restore everything…"))
+                .on_hover_text(tip)
+                .clicked()
+            {
                 self.start_preview(&ctx, true);
             }
             let local = !p.remote_engine();
@@ -759,7 +887,9 @@ impl App {
         });
         ui.add_space(6.0);
         let Some(versions) = &self.versions else {
-            let text = if p.versions {
+            let text = if p.mode == Mode::Archive {
+                "Each archive is an ordinary zip file in the destination folder. Open it with any archive program."
+            } else if p.versions {
                 "Files that a run replaces or deletes are kept here, so you can get them back."
             } else {
                 "This profile doesn't keep old versions. You can turn that on under Edit."
@@ -917,7 +1047,7 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(RichText::new(if new { "New profile" } else { "Edit profile" }).size(22.0).strong());
             ui.add_space(6.0);
-            form(ui, ed, self.remotes.as_deref());
+            form(ui, ed, self.remotes.as_deref(), &self.mailboxes);
             if std::mem::take(&mut ed.add_remote) {
                 self.remote = Some(RemoteForm { service: 0, name: String::new(), values: vec![], error: String::new(), busy: false });
             }
@@ -1033,9 +1163,14 @@ impl App {
         });
         if add {
             (form.busy, form.error) = (true, String::new());
-            let (service, name, values) = (form.service, form.name.trim().to_owned(), form.values.clone());
+            let (service, name, values) = (&remotes::SERVICES[form.service], form.name.trim().to_owned(), form.values.clone());
+            let dirs = self.dirs.clone();
             self.start(ctx, "New remote", true, move |pr| {
-                let done = remotes::add(&remotes::SERVICES[service], &name, &values, None, &pr.meter);
+                let done = if service.id == remotes::MAILBOX {
+                    mailbox::add(&dirs, &name, &values)
+                } else {
+                    remotes::add(service, &name, &values, None, &pr.meter)
+                };
                 Outcome::RemoteAdded(name, done)
             });
         } else if cancel || response.should_close() && !form.busy {
@@ -1043,6 +1178,127 @@ impl App {
                 job.progress.meter.cancel.store(true, Ordering::Relaxed);
             }
             self.remote = None;
+        }
+    }
+
+    fn computers_dialog(&mut self, ctx: &egui::Context) {
+        let Some(v) = &mut self.computers else { return };
+        let (idle, current) = (self.job.is_none(), self.selected.clone().and_then(|id| self.profiles.iter().find(|p| p.id == id)));
+        let (mut close, mut refresh, mut changed) = (false, false, false);
+        let (mut remove, mut run, mut send) = (None, None, None);
+        let response = egui::Modal::new(egui::Id::unique("computers")).show(ctx, |ui| {
+            ui.set_width(640.0);
+            ui.label(RichText::new("Other computers").size(17.0).strong());
+            ui.label(RichText::new("Computers with TwinHold that you can reach with ssh, without typing a password.").weak());
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut v.host).hint_text("anna@laptop").desired_width(220.0));
+                ui.add(egui::TextEdit::singleline(&mut v.command).hint_text("twinhold, or its full path there").desired_width(250.0));
+                if ui.add_enabled(idle, wide("Add")).clicked() {
+                    let c = Computer { host: v.host.trim().into(), command: v.command.trim().into() };
+                    match computers::validate(&c) {
+                        Err(e) => v.message = (format!("{e:#}"), true),
+                        Ok(()) if v.all.iter().any(|x| x.host == c.host) => v.message = (format!("{} is already in the list.", c.host), true),
+                        Ok(()) => {
+                            v.all.push(c);
+                            (v.host, v.command, v.message) = Default::default();
+                            (changed, refresh) = (true, true);
+                        }
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(360.0).min_scrolled_height(360.0).auto_shrink([false, false]).show(ui, |ui| {
+                for c in &v.all {
+                    let found = v.found.get(&c.host);
+                    card(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&c.host).strong());
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add_enabled(idle, egui::Button::new("Remove")).clicked() {
+                                    remove = Some(c.host.clone());
+                                }
+                                if let Some(p) = current {
+                                    let there = matches!(found, Some(Ok(list)) if list.iter().any(|s| s.id == p.id));
+                                    let tip = "Its schedule goes along. The folders must exist there too.";
+                                    if ui
+                                        .add_enabled(
+                                            idle && matches!(found, Some(Ok(_))),
+                                            egui::Button::new(format!("Copy {} there", p.name)).truncate(),
+                                        )
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        send = Some((c.clone(), there));
+                                    }
+                                }
+                            });
+                        });
+                        match found {
+                            None => drop(ui.label(RichText::new("Asking…").weak())),
+                            Some(Err(e)) => drop(ui.add(egui::Label::new(RichText::new(e).color(tone(ui, Tone::Bad))).wrap())),
+                            Some(Ok(list)) if list.is_empty() => drop(ui.label(RichText::new("No profiles yet.").weak())),
+                            Some(Ok(list)) => {
+                                for s in list {
+                                    ui.horizontal(|ui| {
+                                        if ui.add_enabled(idle && !s.running, egui::Button::new("Run").min_size(vec2(60.0, 26.0))).clicked() {
+                                            run = Some((c.clone(), s.id.clone()));
+                                        }
+                                        let (text, t) = match &s.last {
+                                            _ if s.running => ("working…".to_owned(), None),
+                                            None => ("never run".to_owned(), None),
+                                            Some(l) => (
+                                                format!("{}, {}. {}", l.status.label(), ago(l.started), l.summary),
+                                                Some(match l.status {
+                                                    Status::Ok => Tone::Good,
+                                                    Status::Failed => Tone::Bad,
+                                                    _ => Tone::Warn,
+                                                }),
+                                            ),
+                                        };
+                                        let dot = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover()).0.center();
+                                        let colour = t.map_or(palette(ui).weak.gamma_multiply(0.5), |t| tone(ui, t));
+                                        ui.painter().circle_filled(dot, 4.0, colour);
+                                        ui.label(&s.name);
+                                        ui.add(egui::Label::new(RichText::new(&text).weak()).truncate())
+                                            .on_hover_text(format!("{text}\n{} → {}\n{}", s.left, s.right, s.schedule));
+                                    });
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+            let colour = if v.message.1 { tone(ui, Tone::Bad) } else { palette(ui).text };
+            let text = if idle { v.message.0.as_str() } else { "Waiting for an answer…" };
+            ui.add_sized([ui.available_width(), 20.0], egui::Label::new(RichText::new(text).color(colour)).truncate()).on_hover_text(text);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                close = ui.add(wide("Close")).clicked();
+                refresh |= ui.add_enabled(idle && !v.all.is_empty(), wide("Refresh")).clicked();
+            });
+        });
+        if let Some(host) = remove {
+            v.all.retain(|c| c.host != host);
+            changed = true;
+        }
+        if changed && let Err(e) = computers::save(&self.dirs, &v.all) {
+            v.message = (format!("{e:#}"), true);
+        }
+        if let Some((c, id)) = run {
+            self.start(ctx, &c.host.clone(), true, move |pr| Outcome::Elsewhere(computers::run(&c, &id, &pr.meter)));
+        } else if let Some((c, there)) = send {
+            if there { self.ask = Some(Ask::Send(c)) } else { self.send_profile(ctx, c) }
+        } else if refresh {
+            self.ask_computers(ctx);
+        }
+        // Escape belongs to the question on top, if there is one.
+        if close || response.should_close() && self.ask.is_none() {
+            if let Some(job) = &self.job {
+                job.progress.meter.cancel.store(true, Ordering::Relaxed);
+            }
+            self.computers = None;
         }
     }
 
@@ -1121,6 +1377,11 @@ impl App {
                 format!("{}\nas it was before {}.\n\nIf there's a file there now, it's kept as an old version.", v.path, v.when.format("%Y-%m-%d %H:%M")),
                 "Restore",
             ),
+            Ask::Send(c) => (
+                "Replace the profile there?",
+                format!("{} already has a profile with this id. Its settings and schedule are replaced by the ones from this computer.", c.host),
+                "Replace",
+            ),
         };
         let (mut yes, mut no) = (false, false);
         let response = egui::Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
@@ -1138,6 +1399,7 @@ impl App {
             match self.ask.take() {
                 Some(Ask::Alarm(_)) => self.run_preview(ctx),
                 Some(Ask::DeleteProfile) => self.delete_profile(),
+                Some(Ask::Send(c)) => self.send_profile(ctx, c),
                 Some(Ask::RestoreVersion(v)) => {
                     if let Some(p) = self.current().cloned() {
                         let dirs = self.dirs.clone();
@@ -1172,7 +1434,7 @@ fn profile_row(ui: &mut egui::Ui, p: &Profile, selected: bool, status: &str, col
     resp
 }
 
-fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>) {
+fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>, mailboxes: &[String]) {
     let p = &mut ed.profile;
     let picking = ed.picking.is_some();
     let mut add_remote = false;
@@ -1200,18 +1462,16 @@ fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>) {
                 if ui.add_enabled(!picking, egui::Button::new("Browse…")).clicked() {
                     pick = Some((side, loc.local()));
                 }
-                let list = remotes.unwrap_or_default();
-                ui.add_enabled_ui(remotes.is_some(), |ui| {
-                    egui::ComboBox::from_id_salt(label).selected_text("Remotes").width(90.0).show_ui(ui, |ui| {
-                        for r in list {
-                            if ui.selectable_label(loc.path.starts_with(r.as_str()), r).clicked() {
-                                loc.path.clone_from(r);
-                            }
+                let mail = if side == Side::Left { mailboxes } else { &[] };
+                egui::ComboBox::from_id_salt(label).selected_text("Remotes").width(90.0).show_ui(ui, |ui| {
+                    for r in remotes.unwrap_or_default().iter().chain(mail) {
+                        if ui.selectable_label(loc.path.starts_with(r.as_str()), r).clicked() {
+                            loc.path.clone_from(r);
                         }
-                        if ui.selectable_label(false, "Add a server or account…").clicked() {
-                            add_remote = true;
-                        }
-                    });
+                    }
+                    if ui.selectable_label(false, "Add a server or account…").clicked() {
+                        add_remote = true;
+                    }
                 });
             });
         }
@@ -1221,20 +1481,38 @@ fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>) {
             Some(_) => "Remotes are the servers and accounts set up in rclone. Type the folder after the colon.",
         };
         field(ui, "", |ui| ui.label(RichText::new(hint).weak()));
+        field(ui, "", |ui| {
+            let names = "{date}, {year}, {month}, {day}, {hour}, {week}, {weekday}, {computer}, {user}";
+            ui.label(RichText::new("A path can hold {date}, {weekday}, {computer} and more.").weak()).on_hover_text(names)
+        });
+        let zip = p.mode == Mode::Archive;
         field(ui, "Encryption", |ui| {
-            let tip = "Files and names are encrypted in rclone's crypt format before they reach this folder";
-            ui.add_enabled(remotes.is_some() || p.encrypt, egui::Checkbox::new(&mut p.encrypt, format!("Encrypt the {}", b.to_lowercase())))
+            let tip = if zip {
+                "Files in the archive are encrypted with AES-256. Their names stay readable"
+            } else {
+                "Files and names are encrypted in rclone's crypt format before they reach this folder"
+            };
+            ui.add_enabled(remotes.is_some() || zip || p.encrypt, egui::Checkbox::new(&mut p.encrypt, format!("Encrypt the {}", b.to_lowercase())))
                 .on_hover_text(tip);
         });
         field(ui, "Compression", |ui| {
             let tip = "Files are stored in rclone's compressed format, which only rclone and TwinHold can read back";
-            ui.add_enabled(remotes.is_some() || p.compress, egui::Checkbox::new(&mut p.compress, format!("Compress the {}", b.to_lowercase())))
-                .on_hover_text(tip);
+            ui.add_enabled(
+                (remotes.is_some() || p.compress) && !zip,
+                egui::Checkbox::new(&mut p.compress, format!("Compress the {}", b.to_lowercase())),
+            )
+            .on_hover_text(tip)
+            .on_disabled_hover_text(if zip { "Archives are always compressed" } else { "Needs rclone" });
         });
         field(ui, "Password", |ui| {
             let hint = if ed.has_password { "Saved. Leave empty to keep" } else { "Password" };
-            ui.add_enabled(p.encrypt, egui::TextEdit::singleline(&mut ed.password).password(true).hint_text(hint).desired_width(200.0));
-            ui.add_enabled(p.encrypt, egui::TextEdit::singleline(&mut ed.again).password(true).hint_text("Again").desired_width(200.0));
+            let typed = p.encrypt && p.password_command.trim().is_empty();
+            ui.add_enabled(typed, egui::TextEdit::singleline(&mut ed.password).password(true).hint_text(hint).desired_width(200.0));
+            ui.add_enabled(typed, egui::TextEdit::singleline(&mut ed.again).password(true).hint_text("Again").desired_width(200.0));
+        });
+        field(ui, "or a command", |ui| {
+            let hint = "One that prints the password, such as: pass show backup";
+            ui.add_enabled(p.encrypt, egui::TextEdit::singleline(&mut p.password_command).code_editor().hint_text(hint).desired_width(410.0));
         });
         field(ui, "", |ui| {
             ui.label(RichText::new("Write the password down somewhere safe. Without it, the encrypted files can't be recovered.").weak())
@@ -1251,11 +1529,43 @@ fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>) {
             ui.checkbox(&mut p.on_mount, "when its drive is connected");
             ui.checkbox(&mut p.on_login, "when I log in");
         });
+        field(ui, "", |ui| {
+            ui.label("with the program");
+            ui.add(egui::TextEdit::singleline(&mut p.program).hint_text("Such as firefox").desired_width(170.0));
+            ui.checkbox(&mut p.on_start, "when it starts");
+            ui.checkbox(&mut p.on_exit, "when it closes");
+        });
         field(ui, "Allowed hours", |ui| {
             ui.add(egui::DragValue::new(&mut p.from_hour).range(0..=23).custom_formatter(|n, _| format!("{n:02}:00")));
             ui.label("to");
             ui.add(egui::DragValue::new(&mut p.to_hour).range(0..=23).custom_formatter(|n, _| format!("{n:02}:00")));
             ui.label(RichText::new(if p.from_hour == p.to_hour { "Any time" } else { "Automatic runs wait outside these hours" }).weak());
+        });
+        field(ui, "Wait for", |ui| {
+            ui.label("network");
+            ui.add(egui::TextEdit::singleline(&mut p.network).hint_text("Any").desired_width(170.0));
+            if ui.button("Use this one").on_hover_text("The network this computer is connected to now").clicked()
+                && let Some(n) = conditions::networks().into_iter().next()
+            {
+                p.network = n;
+            }
+            ui.checkbox(&mut p.on_mains, "mains power");
+        });
+        field(ui, "", |ui| {
+            ui.label("nobody using the computer for");
+            ui.add(
+                egui::DragValue::new(&mut p.idle_minutes)
+                    .range(0..=600)
+                    .custom_formatter(|n, _| if n == 0.0 { "Don't wait".into() } else { format!("{n} min") }),
+            );
+        });
+        field(ui, "Afterwards", |ui| {
+            egui::ComboBox::from_id_salt("power").selected_text(p.power.label()).width(220.0).show_ui(ui, |ui| {
+                for o in Power::ALL {
+                    ui.selectable_value(&mut p.power, o, o.label());
+                }
+            });
+            ui.label(RichText::new("after daily, weekly or repeated runs").weak());
         });
         field(ui, "Email me", |ui| {
             egui::ComboBox::from_id_salt("email").selected_text(p.email.label()).width(220.0).show_ui(ui, |ui| {
@@ -1308,6 +1618,13 @@ fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>) {
             ui.checkbox(&mut p.compare_content, "Compare contents, not just size and date")
                 .on_hover_text("Reads every file on both sides on every run");
         });
+        field(ui, "Files in use", |ui| {
+            ui.add_enabled(
+                matches!(p.mode, Mode::Backup | Mode::Mirror | Mode::Archive) || p.snapshot,
+                egui::Checkbox::new(&mut p.snapshot, "Copy from a snapshot of the source"),
+            )
+            .on_hover_text("For sources on btrfs. It needs permission to make snapshots, which the user guide explains");
+        });
     });
     section(ui, "Speed", |ui| {
         field(ui, "Renames", |ui| {
@@ -1321,6 +1638,14 @@ fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>) {
                 egui::Checkbox::new(&mut p.fast, "Remember what the destination holds instead of looking through it"),
             )
             .on_hover_text(tip);
+        });
+        field(ui, "Large files", |ui| {
+            ui.checkbox(&mut p.delta, "Only write the parts that changed")
+                .on_hover_text("On btrfs and XFS destinations. Old versions then share what stayed the same")
+        });
+        field(ui, "At once", |ui| {
+            ui.add(egui::DragValue::new(&mut p.workers).range(1..=32));
+            ui.label("files");
         });
         field(ui, "Speed limit", |ui| {
             ui.add(

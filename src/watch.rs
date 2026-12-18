@@ -1,11 +1,12 @@
 //! The background watcher: starts runs when files change, a drive appears, or the user logs in.
 //! Each run is its own process, so a crash or a long run never holds up the others.
 
+use crate::conditions::programs;
 use crate::filter::Filter;
 use crate::model::{Dirs, Mode, Profile, mount_of};
 use anyhow::{Context, Result};
 use notify::{EventKind, RecursiveMode, Watcher};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -26,6 +27,8 @@ struct Watched {
     _watcher: Option<notify::RecommendedWatcher>,
     changed: Option<Instant>,
     mounted: bool,
+    /// The program the profile waits for is running.
+    program: bool,
     /// Watching failed, for example because the folder isn't there yet.
     retry: bool,
     run: Option<Child>,
@@ -45,7 +48,7 @@ pub fn run(dirs: &Dirs) -> Result<()> {
     let mut all = HashMap::new();
     reload(dirs, &mut all, &tx);
     if mark_login() {
-        for w in all.values_mut().filter(|w| w.profile.on_login && w.profile.allowed_now()) {
+        for w in all.values_mut().filter(|w| w.profile.on_login) {
             start(w);
         }
     }
@@ -70,6 +73,7 @@ fn step(dirs: &Dirs, all: &mut HashMap<String, Watched>, tx: &Sender<Event>, rx:
     if profiles {
         reload(dirs, all, tx);
     }
+    let programs = if all.values().any(|w| w.profile.waits_for_program()) { programs() } else { HashSet::new() };
     for w in all.values_mut() {
         if w.run.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
             w.run = None;
@@ -80,13 +84,16 @@ fn step(dirs: &Dirs, all: &mut HashMap<String, Watched>, tx: &Sender<Event>, rx:
         if appeared || w.retry && now {
             *w = Watched { run: w.run.take(), changed: w.changed, ..watch(w.profile.clone(), tx) };
         }
-        if appeared && w.profile.on_mount && w.profile.allowed_now() {
+        let program = is_running(&w.profile, &programs);
+        let (began, ended) = (program && !w.program, !program && w.program);
+        w.program = program;
+        // Runs wait by themselves for the allowed hours and other conditions.
+        if appeared && w.profile.on_mount || w.mounted && (began && w.profile.on_start || ended && w.profile.on_exit) {
             start(w);
         }
         let quiet = Duration::from_secs(w.profile.change_delay.max(1).into());
         // Changes during a run wait for it to finish, then get a run of their own.
-        // Outside the allowed hours, changes are remembered until they start again.
-        if w.run.is_none() && w.mounted && w.profile.allowed_now() && w.changed.is_some_and(|t| t.elapsed() >= quiet) {
+        if w.run.is_none() && w.mounted && w.changed.is_some_and(|t| t.elapsed() >= quiet) {
             w.changed = None;
             start(w);
         }
@@ -107,7 +114,8 @@ fn reload(dirs: &Dirs, all: &mut HashMap<String, Watched>, tx: &Sender<Event>) {
 }
 
 fn watch(p: Profile, tx: &Sender<Event>) -> Watched {
-    let mut w = Watched { mounted: drives_there(&p), _watcher: None, changed: None, retry: false, run: None, profile: p };
+    let program = p.waits_for_program() && is_running(&p, &programs());
+    let mut w = Watched { mounted: drives_there(&p), program, _watcher: None, changed: None, retry: false, run: None, profile: p };
     if w.profile.on_change && w.mounted {
         match watch_files(&w.profile, tx) {
             Ok(x) => w._watcher = Some(x),
@@ -155,7 +163,13 @@ fn watch_files(p: &Profile, tx: &Sender<Event>) -> Result<notify::RecommendedWat
     Ok(w)
 }
 
-fn drives_there(p: &Profile) -> bool {
+/// The system cuts off program names after 15 letters.
+fn is_running(p: &Profile, programs: &HashSet<String>) -> bool {
+    let name = p.program.trim();
+    p.waits_for_program() && (programs.contains(name) || programs.contains(&name.chars().take(15).collect::<String>()))
+}
+
+pub fn drives_there(p: &Profile) -> bool {
     [&p.left, &p.right].into_iter().all(|l| match (l.local(), &l.mount) {
         (Some(path), Some(mount)) => mount_of(&path).is_some_and(|m| m.starts_with(mount)),
         _ => true,

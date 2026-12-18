@@ -1,10 +1,12 @@
 //! Scans, plans and carries out runs, and restores old versions.
 
-use crate::filter::{Filter, OWN_DIR};
+use crate::filter::{Filter, OWN_DIR, TMP_PREFIX};
+use crate::mailbox::Mail;
 use crate::model::{Dirs, Email, Location, Mode, Profile, mount_of, write_private};
 use crate::plan::{self, Action, Item, Side, State, same_meta, within};
 use crate::rclone::Rclone;
-use crate::store::{self, Entry, Kind, Meter, Scan, Store};
+use crate::snapshot::{self, Snapshot};
+use crate::store::{self, Entry, How, Kind, Meter, Scan, Store};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use rayon::prelude::*;
@@ -49,9 +51,10 @@ impl Stores {
         for loc in [&p.left, &p.right] {
             check_mounted(loc)?;
         }
+        let mail = if p.left.is_mailbox() { Some(Store::Mail(Arc::new(Mail::open(dirs, &p.left.path)?))) } else { None };
         if !p.remote_engine() {
-            let local = |l: &Location| Store::Local(l.local().unwrap());
-            return Ok(Stores { left: local(&p.left), right: local(&p.right) });
+            let local = |l: &Location| Ok::<_, anyhow::Error>(Store::Local(l.local().context("This kind of folder can't be used here")?));
+            return Ok(Stores { left: mail.map_or_else(|| local(&p.left), Ok)?, right: local(&p.right)? });
         }
         let rc = Arc::new(Rclone::start()?);
         let open = |l: &Location| match l.local() {
@@ -61,10 +64,11 @@ impl Stores {
         if p.speed_limit > 0 {
             rc.call("core/bwlimit", json!({ "rate": format!("{}B", u64::from(p.speed_limit) * 1000) }))?;
         }
+        if p.mode == Mode::Archive {
+            return Ok(Stores { left: open(&p.left), right: open(&p.right) });
+        }
         let right = if p.encrypt {
-            let password = dirs
-                .password(&p.id)
-                .context("This profile is encrypted, but its password isn't saved on this computer. Enter it in the profile's settings.")?;
+            let password = dirs.encryption_password(p)?;
             let under = p.right.local().map_or_else(|| p.right.path.trim().to_owned(), |l| l.display().to_string());
             let fs = json!({ "type": "crypt", "remote": under, "password": rc.obscure(&password)?, "_root": "" });
             // rclone leaves out names it can't decrypt, so with a wrong password a full backup
@@ -82,7 +86,7 @@ impl Stores {
             Store::Local(path) if p.compress => Store::Remote { fs: compressed(&json!(path.display().to_string())), rc: rc.clone() },
             other => other,
         };
-        Ok(Stores { left: open(&p.left), right })
+        Ok(Stores { left: mail.unwrap_or_else(|| open(&p.left)), right })
     }
 
     pub fn side(&self, s: Side) -> &Store {
@@ -130,6 +134,8 @@ pub struct Prepared {
     state: State,
     /// When the destination was last really looked through, if this plan relies on that.
     fast: Option<i64>,
+    /// The left side is in here. Kept until the run is over.
+    _snapshot: Option<Snapshot>,
 }
 
 impl Prepared {
@@ -166,7 +172,7 @@ fn fast_key(p: &Profile) -> String {
 }
 
 fn load_fast(dirs: &Dirs, p: &Profile, stores: &Stores) -> Option<Fast> {
-    if !p.fast || p.mode == Mode::Sync {
+    if !p.remembers() {
         return None;
     }
     let f: Fast = serde_json::from_slice(&std::fs::read(dirs.fast(&p.id)).ok()?).ok()?;
@@ -174,6 +180,7 @@ fn load_fast(dirs: &Dirs, p: &Profile, stores: &Stores) -> Option<Fast> {
     let there = match &stores.right {
         Store::Local(root) => root.is_dir(),
         Store::Remote { rc, fs } => !store::is_empty(rc, fs).ok()?,
+        Store::Mail(_) => false,
     };
     (there && f.key == fast_key(p) && (0..RESCAN_DAYS * 86_400).contains(&age)).then_some(f)
 }
@@ -194,22 +201,53 @@ fn load_state(dirs: &Dirs, p: &Profile) -> Result<State> {
 }
 
 pub fn prepare(dirs: &Dirs, p: &Profile, restore: bool, pr: &Progress) -> Result<Prepared> {
+    let p = &p.expanded();
+    if restore && p.mode == Mode::Archive {
+        bail!("Open the archive with any program for zip files to get things back from it.");
+    }
+    if restore && p.left.is_mailbox() {
+        bail!("Messages can't be put back into the mailbox. Any mail program can open the .eml files.");
+    }
     pr.stage("Connecting");
-    let stores = Stores::open(dirs, p)?;
+    let mut stores = Stores::open(dirs, p)?;
     let filter = Filter::new(p)?;
+    let mut held = None;
+    if let (Store::Local(source), true, false) = (&stores.left, p.snapshot && p.mode != Mode::Sync, restore) {
+        pr.stage("Making a snapshot");
+        let (s, inside) = Snapshot::take(source)?;
+        (held, stores.left) = (Some(s), Store::Local(inside));
+    }
     pr.stage("Looking through both folders");
-    let links = !p.remote_engine();
+    let links = !p.remote_engine() || p.mode == Mode::Archive;
     let remembered = if restore { None } else { load_fast(dirs, p, &stores) };
     let fast = remembered.as_ref().map(|f| f.scanned);
     let (left, right) = std::thread::scope(|s| {
         let l = s.spawn(|| stores.left.scan(&filter, links, &pr.meter).with_context(|| p.left.path.clone()));
         let r = match remembered {
             Some(f) => Ok(f.right),
+            // Only the files in the newest archive matter, not what else is in that folder.
+            None if p.mode == Mode::Archive => stores.right.top().map(|t| Scan { missing: t.is_none(), ..Scan::default() }),
             None => stores.right.scan(&filter, links, &pr.meter).with_context(|| p.right.path.clone()),
         };
         (l.join().unwrap_or_else(|_| Err(anyhow!("The scan failed"))), r)
     });
-    let (left, right) = (left?, right?);
+    let (mut left, right) = (left?, right?);
+    if held.is_some()
+        && let Store::Local(root) = &stores.left
+    {
+        use std::os::unix::fs::MetadataExt;
+        let hole = |path: &&String| std::fs::symlink_metadata(root.join(path)).is_ok_and(|m| m.ino() == snapshot::HOLE);
+        let holes: Vec<String> = left.entries.iter().filter(|(_, e)| e.is_dir()).map(|(path, _)| path).filter(hole).cloned().collect();
+        holes.iter().for_each(|h| left.block(h, "is a separate subvolume, which the snapshot leaves out"));
+    }
+    if p.left.is_mailbox() {
+        // Messages never change, and servers round their sizes, so one that's there is the same.
+        for (path, e) in left.entries.iter_mut().filter(|(_, e)| !e.is_dir()) {
+            if let Some(r) = right.entries.get(path).filter(|r| !r.is_dir()) {
+                e.clone_from(r);
+            }
+        }
+    }
     let state = if p.mode == Mode::Sync && !restore { load_state(dirs, p)? } else { State::new() };
 
     let (from, to, dest) = if restore { (&right, &left, &p.left) } else { (&left, &right, &p.right) };
@@ -235,6 +273,9 @@ pub fn prepare(dirs: &Dirs, p: &Profile, restore: bool, pr: &Progress) -> Result
         });
         pr.meter.check()?;
     }
+    if p.mode == Mode::Archive && unchanged(dirs, p, &stores.right, &left)? {
+        made.same = std::mem::take(&mut made.items).into_iter().map(|i| i.path).collect();
+    }
     let printed = if restore { vec![] } else { crate::script::apply(&p.script, &mut made.items)? };
     let mut warnings: Vec<String> =
         left.warnings.iter().map(|w| format!("Left: {w}")).chain(right.warnings.iter().map(|w| format!("Right: {w}"))).collect();
@@ -243,7 +284,125 @@ pub fn prepare(dirs: &Dirs, p: &Profile, restore: bool, pr: &Progress) -> Result
     if left.no_mtime || right.no_mtime {
         warnings.push("This remote doesn't store file dates, so a change that keeps a file's size won't be noticed.".into());
     }
-    Ok(Prepared { profile: p.clone(), stores, left, right, items: made.items, same: made.same, warnings, restore, state, fast })
+    Ok(Prepared { profile: p.clone(), stores, left, right, items: made.items, same: made.same, warnings, restore, state, fast, _snapshot: held })
+}
+
+/// Whether this was already asked in the last day.
+fn told_today(dirs: &Dirs) -> bool {
+    let path = dirs.state.join("drive-warning");
+    let recent = std::fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 86_400));
+    if !recent {
+        let _ = write_private(&path, b"");
+    }
+    recent
+}
+
+/// Identifies what an archive would hold.
+fn fingerprint(p: &Profile, left: &Scan) -> Result<String> {
+    let all = serde_json::to_vec(&(ran_key(p), &p.exclude, p.max_size_mb, &p.script, p.encrypt, &left.entries))?;
+    Ok(blake3::hash(&all).to_hex().to_string())
+}
+
+/// The archives this profile made, oldest first.
+fn archives(p: &Profile, right: &Store) -> Result<Vec<(String, DateTime<Local>)>> {
+    let when = |name: &str| {
+        let stamp = name.strip_prefix(&p.id)?.strip_prefix('-')?.strip_suffix(".zip")?;
+        Local.from_local_datetime(&NaiveDateTime::parse_from_str(stamp, STAMP).ok()?).earliest()
+    };
+    let mut all: Vec<_> = right.top()?.unwrap_or_default().into_iter().filter_map(|n| Some((n.clone(), when(&n)?))).collect();
+    all.sort();
+    Ok(all)
+}
+
+/// Whether the newest archive already holds all of this.
+fn unchanged(dirs: &Dirs, p: &Profile, right: &Store, left: &Scan) -> Result<bool> {
+    let saved = std::fs::read_to_string(dirs.archived(&p.id)).unwrap_or_default();
+    let Some((print, name)) = saved.split_once('\n') else { return Ok(false) };
+    Ok(print == fingerprint(p, left)? && archives(p, right)?.iter().any(|(n, _)| n == name))
+}
+
+/// Makes a new archive, then removes the ones beyond the profile's limits.
+fn archive(dirs: &Dirs, pre: &Prepared, pr: &Progress, report: &mut Report) -> Result<()> {
+    let (p, right) = (&pre.profile, &pre.stores.right);
+    let Store::Local(source) = &pre.stores.left else { bail!("Only a folder on this computer can be archived.") };
+    let items: Vec<&Item> = pre.items.iter().filter(|i| matches!(i.action, Action::Copy(_))).collect();
+    if items.is_empty() {
+        return Ok(());
+    }
+    let password = if p.encrypt { Some(dirs.encryption_password(p)?) } else { None };
+    if pre.right.missing {
+        right.create_root()?;
+    }
+    let files = items.iter().filter(|i| !i.is_dir()).count();
+    pr.stage("Writing the archive");
+    pr.meter.bytes.store(0, Ordering::Relaxed);
+    pr.total.store(items.len(), Ordering::Relaxed);
+    pr.total_bytes.store(items.iter().map(|i| i.bytes()).sum(), Ordering::Relaxed);
+    let name = format!("{}-{}.zip", p.id, Local::now().format(STAMP));
+    // Beside the finished one, or in TwinHold's own folder before being sent off.
+    let folder = if let Store::Local(root) = right { root.clone() } else { dirs.state.join("archives") };
+    std::fs::create_dir_all(&folder)?;
+    // Left behind by runs that were killed.
+    for e in std::fs::read_dir(&folder)?.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(TMP_PREFIX)) {
+        let old = e.metadata().ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok()?.elapsed().ok()).is_some_and(|t| t.as_secs() > 86_400);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let tmp = folder.join(store::tmp_name());
+    let mut make = || -> Result<(u64, bool)> {
+        let (inside, problems) = crate::archive::write(source, &items, &tmp, password.as_deref(), &pr.meter, &pr.done)?;
+        if p.verify {
+            pr.stage("Reading the archive back");
+            crate::archive::check(&tmp, inside, password.as_deref(), &pr.meter)?;
+        }
+        let whole = problems.is_empty();
+        report.errors.extend(problems);
+        let size = std::fs::metadata(&tmp)?.len();
+        match right {
+            Store::Local(root) => store::rename_new(&tmp, &root.join(&name))?,
+            _ => {
+                pr.stage("Sending the archive");
+                let (from, file) = (Store::Local(folder.clone()), tmp.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                let entry = from.stat(&file)?.context("The archive is gone")?;
+                store::copy((&from, &file), (right, &name), &entry, How::default(), &Meter::default(), false, &mut || Ok(()))?;
+            }
+        }
+        Ok((size, whole))
+    };
+    let made = make();
+    let _ = std::fs::remove_file(&tmp);
+    let (size, mut whole) = made?;
+    (report.copied, report.bytes) = (files, size);
+    report.actions.push(format!("→ {name}"));
+    report.actions.extend(items.iter().map(|i| format!("+ {}", i.path)));
+    write_private(&dirs.ran(&p.id), ran_key(p).as_bytes())?;
+    if pre.items.iter().any(|i| i.action != i.planned) {
+        whole = false;
+        report.warnings.push("Some files were left out by hand, so the next run makes a complete archive.".into());
+    }
+    if pre.left.blocked.iter().any(|b| source.join(b).is_dir()) {
+        whole = false;
+        report.warnings.push("Older archives were kept, because some folders couldn't be read. If that's normal, leave those folders out.".into());
+    }
+    // Otherwise the next run tries again, and no older archive is removed for this one.
+    if !whole {
+        let _ = std::fs::remove_file(dirs.archived(&p.id));
+        return Ok(());
+    }
+    write_private(&dirs.archived(&p.id), format!("{}\n{name}", fingerprint(p, &pre.left)?).as_bytes())?;
+    if p.versions {
+        let all = archives(p, right)?;
+        for (n, (old, when)) in all.iter().rev().enumerate().skip(1) {
+            let many = p.keep_versions > 0 && n >= p.keep_versions as usize;
+            let aged = p.keep_days > 0 && Local::now() - *when > chrono::Duration::days(p.keep_days.into());
+            if many || aged {
+                right.remove_file(old)?;
+                report.actions.push(format!("× {old}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Compares what's in the files where the date isn't enough: always if the profile says so, and for
@@ -387,6 +546,7 @@ pub fn is_running(dirs: &Dirs, id: &str) -> bool {
 
 /// A complete run: command before, scan, changes, command after, log.
 pub fn run(dirs: &Dirs, p: &Profile, opt: Options, pr: &Progress) -> Report {
+    let p = &p.expanded();
     finish(dirs, p, opt, false, pr, |report| {
         let prepared = prepare(dirs, p, false, pr)?;
         execute(dirs, prepared, opt, pr, report)
@@ -504,7 +664,13 @@ fn execute(dirs: &Dirs, pre: Prepared, opt: Options, pr: &Progress, report: &mut
     report.warnings = pre.warnings.clone();
     // An error, so it reaches the user however the run was started.
     if !cfg!(test) {
-        report.errors.extend(crate::health::failing());
+        let failing = crate::health::failing();
+        // The watcher can start many runs a day, which mustn't each raise the alarm.
+        if opt.watched && !failing.is_empty() && told_today(dirs) {
+            report.warnings.extend(failing);
+        } else {
+            report.errors.extend(failing);
+        }
     }
     report.conflicts = pre.items.iter().filter(|i| i.action == Action::Conflict).count();
     let sync = p.mode == Mode::Sync && !pre.restore;
@@ -515,6 +681,9 @@ fn execute(dirs: &Dirs, pre: Prepared, opt: Options, pr: &Progress, report: &mut
         && let Some(why) = pre.alarm()
     {
         bail!("Nothing was changed. {why} Preview the profile, and run it from there if this is right.");
+    }
+    if p.mode == Mode::Archive {
+        return archive(dirs, &pre, pr, report);
     }
     for (scan, store) in [(&pre.left, &pre.stores.left), (&pre.right, &pre.stores.right)] {
         for path in &scan.stale {
@@ -606,7 +775,7 @@ fn execute(dirs: &Dirs, pre: Prepared, opt: Options, pr: &Progress, report: &mut
 /// Anything short of a clean run forgets the destination, so the next run looks through it again.
 fn save_fast(dirs: &Dirs, pre: &Prepared, done: &Done, pr: &Progress) -> Result<()> {
     let (p, path) = (&pre.profile, dirs.fast(&pre.profile.id));
-    if !p.fast || !done.errors.is_empty() || pr.meter.cancel.load(Ordering::Relaxed) {
+    if !p.remembers() || !done.errors.is_empty() || pr.meter.cancel.load(Ordering::Relaxed) {
         let _ = std::fs::remove_file(path);
         return Ok(());
     }
@@ -655,7 +824,7 @@ impl Job<'_> {
     fn parallel(&self, items: &[&Item]) {
         let next = AtomicUsize::new(0);
         std::thread::scope(|s| {
-            for _ in 0..WORKERS.min(items.len()) {
+            for _ in 0..usize::from(self.pre.profile.workers).clamp(1, 64).min(items.len()) {
                 s.spawn(|| {
                     while let Some(i) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
                         self.item(i);
@@ -767,7 +936,8 @@ impl Job<'_> {
         let (from, store) = (self.pre.stores.side(to.other()), self.pre.stores.side(to));
         let keep = version_path(&self.stamp, dest);
         let mut moved = false;
-        let result = store::copy((from, path), (store, dest), entry, self.pre.profile.verify, &self.pr.meter, replacing, &mut || {
+        let how = How { verify: self.pre.profile.verify, delta: self.pre.profile.delta };
+        let result = store::copy((from, path), (store, dest), entry, how, &self.pr.meter, replacing, &mut || {
             if replacing && self.pre.profile.versions {
                 store.rename(dest, &keep).context("couldn't be moved to the old versions")?;
                 moved = true;
@@ -837,6 +1007,7 @@ fn versions_on(store: &Store, side: Side) -> Result<Vec<Version>> {
 
 /// Every old version this profile can restore, newest first.
 pub fn versions(dirs: &Dirs, p: &Profile) -> Result<Vec<Version>> {
+    let p = &p.expanded();
     let stores = Stores::open(dirs, p)?;
     let mut all = versions_on(&stores.right, Side::Right)?;
     if p.mode == Mode::Sync {
@@ -849,6 +1020,10 @@ pub fn versions(dirs: &Dirs, p: &Profile) -> Result<Vec<Version>> {
 /// Puts an old version back where it belongs: into the source for a backup, or into the same folder
 /// for a sync. A file that's there now becomes an old version itself.
 pub fn restore_version(dirs: &Dirs, p: &Profile, v: &Version) -> Result<()> {
+    let p = &p.expanded();
+    if p.left.is_mailbox() {
+        bail!("Messages can't be put back into the mailbox. Any mail program can open the .eml files.");
+    }
     let _held = lock(dirs, &p.id)?;
     let stores = Stores::open(dirs, p)?;
     let to = if p.mode == Mode::Sync { v.side } else { Side::Left };
@@ -863,13 +1038,14 @@ pub fn restore_version(dirs: &Dirs, p: &Profile, v: &Version) -> Result<()> {
     let keep = version_path(&Local::now().format(STAMP).to_string(), &v.path);
     let mut moved = false;
     let source = version_path(&v.stamp, &v.path);
-    let result = store::copy((from, &source), (store, &v.path), &v.entry, true, &Meter::default(), now.is_some(), &mut || {
-        if now.is_some() {
-            store.rename(&v.path, &keep)?;
-            moved = true;
-        }
-        Ok(())
-    });
+    let result =
+        store::copy((from, &source), (store, &v.path), &v.entry, How { verify: true, delta: false }, &Meter::default(), now.is_some(), &mut || {
+            if now.is_some() {
+                store.rename(&v.path, &keep)?;
+                moved = true;
+            }
+            Ok(())
+        });
     if result.is_err() && moved {
         store.rename(&keep, &v.path)?;
     }
@@ -879,6 +1055,7 @@ pub fn restore_version(dirs: &Dirs, p: &Profile, v: &Version) -> Result<()> {
 /// Reads every file at the destination and compares it with the checksum from last time. A file
 /// whose contents changed while its size and date didn't has been damaged.
 pub fn check(dirs: &Dirs, p: &Profile, pr: &Progress) -> Report {
+    let p = &p.expanded();
     let start = Local::now();
     let mut report = Report { started: start.timestamp_millis(), ..Default::default() };
     let mut work = || -> Result<()> {

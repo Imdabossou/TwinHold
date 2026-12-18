@@ -500,3 +500,169 @@ fn compressed_backups_round_trip() {
         assert_eq!(e.get("l/d/big.txt").unwrap(), "short now");
     }
 }
+
+fn zip_names(path: &std::path::Path) -> Vec<String> {
+    let z = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+    let mut v: Vec<String> = z.file_names().map(|n| n.unwrap().into_owned()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn archives_are_made_on_changes_and_tidied() {
+    let mut e = Env::new(Mode::Archive);
+    e.p.keep_versions = 2;
+    e.put("l/a/one.txt", "one");
+    e.put("l/skip.tmp", "x");
+    e.p.exclude = "*.tmp".into();
+    std::os::unix::fs::symlink("a/one.txt", e.at("l/link")).unwrap();
+    e.put("r/notes.zip", "not ours");
+    e.put("r/test-old.zip", "not ours either");
+    assert_eq!(e.ok().copied, 2);
+    let first = archives(&e.p, &Store::Local(e.at("r"))).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(zip_names(&e.at("r").join(&first[0].0)), ["a/", "a/one.txt", "link"]);
+    assert!(e.ok().actions.is_empty(), "nothing changed");
+    for text in ["two!", "three"] {
+        e.put("l/a/one.txt", text);
+        e.ok();
+    }
+    let now = archives(&e.p, &Store::Local(e.at("r"))).unwrap();
+    assert!(now.len() == 2 && !now.contains(&first[0]));
+    assert!(e.get("r/notes.zip").is_some() && e.get("r/test-old.zip").is_some());
+    let mut z = zip::ZipArchive::new(fs::File::open(e.at("r").join(&now[1].0)).unwrap()).unwrap();
+    assert_eq!(std::io::read_to_string(z.by_name("a/one.txt").unwrap()).unwrap(), "three");
+    // A deleted archive is made again.
+    fs::remove_file(e.at("r").join(&now[1].0)).unwrap();
+    assert_eq!(e.ok().copied, 2);
+}
+
+#[test]
+fn encrypted_archives_need_the_password() {
+    let mut e = Env::new(Mode::Archive);
+    e.put("l/secret.txt", "very private text");
+    (e.p.encrypt, e.p.password_command) = (true, "echo hunter2".into());
+    e.ok();
+    let made = archives(&e.p, &Store::Local(e.at("r"))).unwrap().remove(0).0;
+    let path = e.at("r").join(made);
+    let mut z = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+    assert!(z.by_name("secret.txt").is_err());
+    assert!(crate::archive::check(&path, 1, Some("wrong"), &Meter::default()).is_err());
+    assert!(crate::archive::check(&path, 2, Some("hunter2"), &Meter::default()).is_err());
+    crate::archive::check(&path, 1, Some("hunter2"), &Meter::default()).unwrap();
+}
+
+#[test]
+fn an_unreadable_file_is_reported_and_keeps_older_archives() {
+    let mut e = Env::new(Mode::Archive);
+    e.p.keep_versions = 1;
+    e.put("l/a", "a");
+    e.put("l/b", "b");
+    e.ok();
+    e.put("l/c", "c");
+    fs::set_permissions(e.at("l/b"), fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(e.at("l/b")).is_ok() {
+        return; // root can read everything
+    }
+    let r = e.run_with(Options::default());
+    assert_eq!((r.status, r.errors.len()), (Status::Problems, 1), "{r:?}");
+    assert_eq!(archives(&e.p, &Store::Local(e.at("r"))).unwrap().len(), 2);
+}
+
+#[test]
+fn partial_archives_do_not_replace_complete_ones() {
+    let mut e = Env::new(Mode::Archive);
+    e.p.keep_versions = 1;
+    e.put("l/a", "a");
+    e.put("l/d/b", "b");
+    let made = |e: &Env| archives(&e.p, &Store::Local(e.at("r"))).unwrap().len();
+    // Skipping a file in the preview only counts for that run.
+    let mut pre = prepare(&e.dirs, &e.p, false, &Progress::default()).unwrap();
+    pre.items.iter_mut().find(|i| i.path == "a").unwrap().action = Action::Skip;
+    assert_eq!(run_prepared(&e.dirs, pre, Options::default(), &Progress::default()).copied, 1);
+    assert_eq!(e.ok().copied, 2);
+    assert_eq!(made(&e), 1);
+    // An unreadable folder isn't a deleted one.
+    fs::set_permissions(e.at("l/d"), fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(e.at("l/d")).is_err() {
+        e.put("l/a", "new");
+        e.run_with(Options::default());
+        assert_eq!(made(&e), 2);
+    }
+    fs::set_permissions(e.at("l/d"), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn archives_go_to_remotes() {
+    if !have_rclone() {
+        return;
+    }
+    let mut e = Env::new(Mode::Archive);
+    e.p.right.path = format!(":alias,remote='{}':", e.at("r").display());
+    e.p.keep_versions = 1;
+    for text in ["1", "22"] {
+        e.put("l/a", text);
+        e.ok();
+    }
+    assert!(e.ok().actions.is_empty());
+    let made = archives(&e.p, &Store::Local(e.at("r"))).unwrap();
+    assert_eq!(made.len(), 1);
+    assert_eq!(zip_names(&e.at("r").join(&made[0].0)), ["a"]);
+    assert_eq!(fs::read_dir(e.at("state/archives")).unwrap().count(), 0);
+}
+
+#[test]
+fn large_files_are_updated_in_part() {
+    // Only shares data where the drive can, but the result must be right everywhere.
+    let mut e = Env::new(Mode::Mirror);
+    e.p.delta = true;
+    let mut data: Vec<u8> = (0..6_000_000u32).map(|n| (n % 251) as u8).collect();
+    fs::write(e.at("l/big"), &data).unwrap();
+    e.ok();
+    for size in [5_500_000, 7_000_000] {
+        data.resize(size, 7);
+        data[3_000_000] ^= 0xff;
+        fs::write(e.at("l/big"), &data).unwrap();
+        assert_eq!(e.ok().copied, 1);
+        assert!(fs::read(e.at("r/big")).unwrap() == data);
+    }
+    let old = e.versions();
+    assert_eq!(old.iter().map(|v| v.entry.size).collect::<Vec<_>>(), [5_500_000, 6_000_000]);
+}
+
+#[test]
+fn mailboxes_are_backed_up_and_mirrored() {
+    let mut e = Env::new(Mode::Backup);
+    let text = |n: u32| format!("Subject: {n}\r\n\r\nHello\r\n");
+    let messages = Arc::new(Mutex::new(BTreeMap::from([(3, text(3)), (8, text(8))])));
+    let port = crate::mailbox::tests::serve(messages.clone());
+    let add =
+        |name: &str, pass: &str| crate::mailbox::add(&e.dirs, name, &["127.0.0.1".into(), port.to_string(), "anna@example.com".into(), pass.into()]);
+    assert!(add("work", "wrong").is_err());
+    add("work", "right").unwrap();
+    assert!(add("work", "right").is_err(), "taken");
+    e.p.left.path = "mailbox:work".into();
+    let r = e.ok();
+    assert_eq!(r.copied, 2, "{r:?}");
+    assert_eq!(e.tree("r"), ["Entwürfe", "INBOX", "INBOX/7-3.eml", "INBOX/7-8.eml"]);
+    assert_eq!(e.get("r/INBOX/7-8.eml").unwrap(), text(8));
+    assert!(e.ok().actions.is_empty(), "the server's sizes are off by a little");
+    messages.lock().unwrap().remove(&3);
+    messages.lock().unwrap().insert(9, text(9));
+    assert_eq!(e.ok().copied, 1);
+    assert!(e.get("r/INBOX/7-3.eml").is_some(), "a backup keeps deleted messages");
+    e.p.mode = Mode::Mirror;
+    assert_eq!(e.ok().deleted, 1);
+    assert!(prepare(&e.dirs, &e.p, true, &Progress::default()).is_err(), "no restoring into a mailbox");
+    e.p.mode = Mode::Sync;
+    assert_eq!(e.run_with(Options::default()).status, Status::Failed);
+}
+
+#[test]
+fn dated_destinations_start_anew_each_day() {
+    let mut e = Env::new(Mode::Backup);
+    e.p.right.path += "/{year}";
+    e.put("l/a", "a");
+    assert_eq!(e.ok().copied, 1);
+    assert_eq!(e.get(&format!("r/{}/a", Local::now().format("%Y"))).as_deref(), Some("a"));
+}

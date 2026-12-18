@@ -8,12 +8,14 @@ TwinHold backs up, mirrors and synchronises folders on Linux, to another drive, 
 
 ## Features
 
-- **Backup, mirror or two-way sync**, with a preview where you can change any decision
-- **Old versions** of replaced and deleted files, restored with a click
+- **Backup, mirror, two-way sync or dated zip archives**, with a preview where you can change any decision
+- **Old versions** of replaced and deleted files, restored with a click, and a side-by-side view of what changed
 - **Careful by design**: it stops if a drive isn't mounted, a folder has vanished, or unusually many files would change
-- **Remote and cloud storage** through [rclone](https://rclone.org): SFTP, S3, WebDAV, Google Drive, OneDrive and more
+- **Remote and cloud storage** through [rclone](https://rclone.org): SFTP, network shares, S3, WebDAV, Google Drive, OneDrive and more
+- **Mailbox backup** over IMAP, one file per message
 - **Encryption** of file contents and names, before they leave your computer
-- **Schedules** that run in the background without the window open, plus a command line for scripts
+- **Runs by itself**: on a schedule, when files change, or when a drive is connected, with email reports if you want them
+- **Other computers**: see, start and copy profiles over SSH, or use the command line
 
 <p>
   <img src="docs/edit.png" width="385" alt="Editing a profile">

@@ -31,7 +31,7 @@ fn read(store: &Store, path: &str, e: &Entry) -> Result<String> {
         Store::Local(root) => std::fs::read(root.join(path))?,
         remote => {
             let dir = Temp::new()?;
-            store::copy((remote, path), (&Store::Local(dir.0.clone()), "file"), e, false, &Meter::default(), false, &mut || Ok(()))?;
+            store::copy((remote, path), (&Store::Local(dir.0.clone()), "file"), e, store::How::default(), &Meter::default(), false, &mut || Ok(()))?;
             std::fs::read(dir.0.join("file"))?
         }
     };
@@ -42,10 +42,10 @@ fn read(store: &Store, path: &str, e: &Entry) -> Result<String> {
 }
 
 /// A private folder for one downloaded file.
-struct Temp(std::path::PathBuf);
+pub struct Temp(pub std::path::PathBuf);
 
 impl Temp {
-    fn new() -> Result<Temp> {
+    pub fn new() -> Result<Temp> {
         use std::os::unix::fs::DirBuilderExt;
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let base = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, Into::into);

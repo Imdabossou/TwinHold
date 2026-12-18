@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -77,7 +77,7 @@ pub struct Scan {
 }
 
 impl Scan {
-    fn block(&mut self, path: &str, why: impl std::fmt::Display) {
+    pub fn block(&mut self, path: &str, why: impl std::fmt::Display) {
         self.blocked.insert(path.to_owned());
         self.warnings.push(format!("{path}: {why}"));
     }
@@ -86,8 +86,15 @@ impl Scan {
 #[derive(Clone)]
 pub enum Store {
     Local(PathBuf),
-    Remote { rc: Arc<Rclone>, fs: Value },
+    Remote {
+        rc: Arc<Rclone>,
+        fs: Value,
+    },
+    /// Only ever the source.
+    Mail(Arc<crate::mailbox::Mail>),
 }
+
+const READ_ONLY: &str = "A mailbox can't be changed";
 
 /// Counters shared with whoever is watching a run.
 #[derive(Default)]
@@ -102,7 +109,7 @@ pub struct Meter {
 
 impl Meter {
     /// Counts copied bytes, waiting if they went faster than the limit.
-    fn copied(&self, n: u64) -> Result<()> {
+    pub fn copied(&self, n: u64) -> Result<()> {
         let began = self.began.get_or_init(std::time::Instant::now);
         let total = self.bytes.fetch_add(n, Ordering::Relaxed) + n;
         let limit = self.limit.load(Ordering::Relaxed);
@@ -164,6 +171,7 @@ impl Store {
                     }
                 }
             }
+            Store::Mail(m) => m.scan(filter, meter, &mut out)?,
         }
         Ok(out)
     }
@@ -183,6 +191,7 @@ impl Store {
                 let item = &rc.call("operations/stat", json!({ "fs": fs, "remote": path }))?["item"];
                 if item.is_null() { Ok(None) } else { parse_item(item).map(Some).context("has no known size") }
             }
+            Store::Mail(m) => Ok(m.stat(path)),
         }
     }
 
@@ -190,6 +199,7 @@ impl Store {
         match self {
             Store::Local(root) => fs::create_dir_all(root).with_context(|| format!("Couldn't create {}", root.display())),
             Store::Remote { rc, fs } => rc.call("operations/mkdir", json!({ "fs": fs, "remote": "" })).map(drop),
+            Store::Mail(_) => bail!(READ_ONLY),
         }
     }
 
@@ -201,6 +211,7 @@ impl Store {
                 r => Ok(r?),
             },
             Store::Remote { rc, fs } => rc.call("operations/mkdir", json!({ "fs": fs, "remote": path })).map(drop),
+            Store::Mail(_) => bail!(READ_ONLY),
         }
     }
 
@@ -208,6 +219,7 @@ impl Store {
         match self {
             Store::Local(root) => Ok(fs::remove_file(root.join(path))?),
             Store::Remote { rc, fs } => rc.call("operations/deletefile", json!({ "fs": fs, "remote": path })).map(drop),
+            Store::Mail(_) => bail!(READ_ONLY),
         }
     }
 
@@ -227,6 +239,7 @@ impl Store {
                 Err(e) if e.to_string().contains("not empty") => Ok(false),
                 Err(e) => Err(e),
             },
+            Store::Mail(_) => bail!(READ_ONLY),
         }
     }
 
@@ -243,7 +256,7 @@ impl Store {
                     // A different drive mounted inside the folder.
                     Err(e) if e.kind() == ErrorKind::CrossesDevices => {
                         let entry = self.stat(from)?.context("is gone")?;
-                        copy_local(&a, &b, &entry, true, &Meter::default())?;
+                        copy_local(&a, &b, &entry, How { verify: true, delta: false }, &Meter::default(), None)?;
                         Ok(fs::remove_file(&a)?)
                     }
                     r => Ok(r?),
@@ -252,6 +265,7 @@ impl Store {
             Store::Remote { rc, fs } => {
                 rc.call("operations/movefile", json!({ "srcFs": fs, "srcRemote": from, "dstFs": fs, "dstRemote": to })).map(drop)
             }
+            Store::Mail(_) => bail!(READ_ONLY),
         }
     }
 
@@ -278,6 +292,37 @@ impl Store {
                 let all = list_remote(rc, fs, dir)?.unwrap_or_default();
                 Ok(all.into_iter().filter_map(|(p, e)| Some((p.strip_prefix(&prefix)?.to_owned(), e?))).collect())
             }
+            Store::Mail(_) => Ok(vec![]),
+        }
+    }
+
+    /// The names of the files at the top. None if this side doesn't exist.
+    pub fn top(&self) -> Result<Option<Vec<String>>> {
+        match self {
+            Store::Local(root) => match fs::read_dir(root) {
+                Ok(list) => {
+                    let mut names = vec![];
+                    for e in list {
+                        let e = e?;
+                        if e.file_type()?.is_file() {
+                            names.extend(e.file_name().into_string().ok());
+                        }
+                    }
+                    Ok(Some(names))
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e).with_context(|| format!("Can't read {}", root.display())),
+            },
+            Store::Remote { rc, fs } => {
+                match rc
+                    .call("operations/list", json!({ "fs": fs, "remote": "", "opt": { "noMimeType": true, "noModTime": true, "filesOnly": true } }))
+                {
+                    Ok(v) => Ok(Some(v["list"].as_array().into_iter().flatten().filter_map(|i| i["Path"].as_str().map(str::to_owned)).collect())),
+                    Err(e) if e.to_string().contains("directory not found") => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
+            Store::Mail(_) => bail!(READ_ONLY),
         }
     }
 
@@ -285,6 +330,7 @@ impl Store {
         match self {
             Store::Local(root) => json!(root.display().to_string()),
             Store::Remote { fs, .. } => fs.clone(),
+            Store::Mail(_) => Value::Null,
         }
     }
 }
@@ -381,23 +427,42 @@ fn join(a: &str, b: &str) -> String {
     if a.is_empty() { b.to_owned() } else { format!("{a}/{b}") }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct How {
+    /// Read the copy back and compare it.
+    pub verify: bool,
+    /// Start a large file's copy from the old one, where the drive can share data between files.
+    pub delta: bool,
+}
+
+/// Smaller files aren't worth comparing piece by piece.
+const DELTA_FROM: u64 = 4 << 20;
+const PIECE: usize = 64 << 10;
+
 /// Copies `path` between sides. `replacing` says whether a file is expected at the destination, and
 /// `displace` moves it away, once the new copy is safely there if possible.
 pub fn copy(
     (from, path): (&Store, &str),
     (to, dest): (&Store, &str),
     entry: &Entry,
-    verify: bool,
+    how: How,
     meter: &Meter,
     replacing: bool,
     displace: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
+    if let Store::Mail(m) = from {
+        let dir = crate::compare::Temp::new()?;
+        m.save(path, &dir.0.join("file"))?;
+        let local = Store::Local(dir.0.clone());
+        let entry = local.stat("file")?.context("couldn't be saved")?;
+        return copy((&local, "file"), (to, dest), &entry, how, meter, replacing, displace);
+    }
     let rc = match (from, to) {
         (Store::Local(a), Store::Local(b)) => {
             let (src, dst) = (a.join(path), b.join(dest));
             let tmp = dst.with_file_name(tmp_name());
             let done = (|| {
-                copy_local(&src, &tmp, entry, verify, meter)?;
+                copy_local(&src, &tmp, entry, how, meter, replacing.then_some(&dst))?;
                 displace()?;
                 if replacing { Ok(fs::rename(&tmp, &dst)?) } else { rename_new(&tmp, &dst) }
             })();
@@ -407,6 +472,7 @@ pub fn copy(
             return done;
         }
         (Store::Remote { rc, .. }, _) | (_, Store::Remote { rc, .. }) => rc,
+        _ => bail!(READ_ONLY),
     };
     meter.check()?;
     displace()?;
@@ -421,7 +487,7 @@ pub fn copy(
 }
 
 /// Renames without ever replacing a file that has turned up in the meantime.
-fn rename_new(from: &Path, to: &Path) -> Result<()> {
+pub fn rename_new(from: &Path, to: &Path) -> Result<()> {
     use rustix::{fs::CWD, io::Errno};
     match rustix::fs::renameat_with(CWD, from, CWD, to, rustix::fs::RenameFlags::NOREPLACE) {
         Ok(()) => Ok(()),
@@ -437,12 +503,13 @@ fn rename_new(from: &Path, to: &Path) -> Result<()> {
     }
 }
 
-fn tmp_name() -> String {
+pub fn tmp_name() -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     format!("{TMP_PREFIX}{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
 }
 
-fn copy_local(src: &Path, tmp: &Path, entry: &Entry, verify: bool, meter: &Meter) -> Result<()> {
+/// `old` is the file the copy will replace.
+fn copy_local(src: &Path, tmp: &Path, entry: &Entry, how: How, meter: &Meter, old: Option<&Path>) -> Result<()> {
     if let Kind::Link(target) = &entry.kind {
         std::os::unix::fs::symlink(target, tmp)?;
         let time = rustix::fs::Timespec { tv_sec: entry.mtime.div_euclid(1_000_000_000), tv_nsec: entry.mtime.rem_euclid(1_000_000_000) as _ };
@@ -452,8 +519,17 @@ fn copy_local(src: &Path, tmp: &Path, entry: &Entry, verify: bool, meter: &Meter
     }
     let nofollow = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
     let mut input = fs::OpenOptions::new().read(true).custom_flags(nofollow).open(src).context("can't be opened")?;
-    let mut output = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp).context("can't be created at the destination")?;
+    let mut output =
+        fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(tmp).context("can't be created at the destination")?;
     let mut hash = blake3::Hasher::new();
+    // The clone shares the old file's data on the drive, so the old version and the new file only
+    // take up space for what's different.
+    let clone = |old: &Path| {
+        let old = fs::OpenOptions::new().read(true).custom_flags(nofollow).open(old)?;
+        Ok::<(), std::io::Error>(rustix::fs::ioctl_ficlone(&output, &old)?)
+    };
+    let cloned = how.delta && entry.size >= DELTA_FROM && old.is_some_and(|o| clone(o).is_ok());
+    let mut there = vec![0u8; if cloned { PIECE } else { 0 }];
     let mut buf = vec![0u8; 1 << 20];
     let mut total = 0;
     loop {
@@ -464,12 +540,25 @@ fn copy_local(src: &Path, tmp: &Path, entry: &Entry, verify: bool, meter: &Meter
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e).context("can't be read"),
         };
-        output.write_all(&buf[..n]).context("can't be written")?;
-        if verify {
+        if cloned {
+            for (k, piece) in buf[..n].chunks(PIECE).enumerate() {
+                let at = total + (k * PIECE) as u64;
+                let same = output.read_exact_at(&mut there[..piece.len()], at).is_ok() && there[..piece.len()] == *piece;
+                if !same {
+                    output.write_all_at(piece, at).context("can't be written")?;
+                }
+            }
+        } else {
+            output.write_all(&buf[..n]).context("can't be written")?;
+        }
+        if how.verify {
             hash.update(&buf[..n]);
         }
         total += n as u64;
         meter.copied(n as u64)?;
+    }
+    if cloned {
+        output.set_len(total)?;
     }
     let now = Entry::from_meta(src, &input.metadata()?)?.context("has an unexpected file type")?;
     if total != entry.size || now.size != entry.size || now.mtime != entry.mtime {
@@ -485,7 +574,7 @@ fn copy_local(src: &Path, tmp: &Path, entry: &Entry, verify: bool, meter: &Meter
     let time = SystemTime::UNIX_EPOCH;
     let offset = Duration::from_nanos(entry.mtime.unsigned_abs());
     output.set_modified(if entry.mtime >= 0 { time + offset } else { time - offset }).context("can't have its date set")?;
-    if verify {
+    if how.verify {
         output.sync_all()?;
         drop(output);
         if hash_file(tmp, meter)? != hash.finalize() {
@@ -524,7 +613,7 @@ mod tests {
         let entry = a.stat("x").unwrap().unwrap();
         // `displace` runs after the data is copied, which is when the other file appears.
         let mut appear = || Ok(fs::write(t.path().join("b/x"), "precious")?);
-        assert!(copy((&a, "x"), (&b, "x"), &entry, false, &Meter::default(), false, &mut appear).is_err());
+        assert!(copy((&a, "x"), (&b, "x"), &entry, How::default(), &Meter::default(), false, &mut appear).is_err());
         assert_eq!(fs::read_to_string(t.path().join("b/x")).unwrap(), "precious");
         assert_eq!(fs::read_dir(t.path().join("b")).unwrap().count(), 1, "no temporary file left");
     }

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Folder backup, mirror and two-way sync for Linux. Rust, egui, rclone for remotes and encryption.
+Folder backup, mirror, two-way sync and archives for Linux. Rust, egui, rclone for remotes and encryption.
 
 ## Commands
 
@@ -23,5 +23,9 @@ Folder backup, mirror and two-way sync for Linux. Rust, egui, rclone for remotes
 
 - rclone silently hides names it can't decrypt, so a wrong password looks like an empty folder. `Stores::open` checks for this.
 - A lock can be held for a moment by a child process that's just starting, so taking it retries for a second.
+- A btrfs snapshot has an empty folder (inode 2) where a nested subvolume was. `prepare` blocks those, or a mirror would delete their backup.
+- Mailbox sizes from IMAP are only roughly right, so a message that exists at the destination counts as the same.
+- Automatic runs wait in their own process (`wait` in `main.rs`), not in the watcher.
+- Imported profiles must not start by themselves: the file may be a stranger's.
 - Size limits are judged on both sides together, or a file that grew past the limit would look deleted.
-- Test the window with a throwaway `HOME`, and don't save schedules there: they go to the real systemd user session.
+- Test the window with a throwaway `HOME`, and don't save schedules there: they go to the real systemd user session. `twinhold import` does so too.

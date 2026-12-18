@@ -79,14 +79,32 @@ pub const SERVICES: &[Service] = &[
     Service { id: "dropbox", label: "Dropbox", fields: &[] },
     Service { id: "box", label: "Box", fields: &[] },
     Service { id: "pcloud", label: "pCloud", fields: &[] },
+    Service {
+        id: MAILBOX,
+        label: "Mailbox (IMAP), to back up",
+        fields: &[
+            f("server", "Server", false, true),
+            f("port", "Port", false, false),
+            f("user", "User name", false, true),
+            f("pass", "Password", true, true),
+        ],
+    },
 ];
+
+/// Not rclone's, but set up in the same place. See `mailbox.rs`.
+pub const MAILBOX: &str = "mailbox";
+
+pub fn valid_name(name: &str) -> Result<()> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || name.starts_with('-') {
+        bail!("Use only letters, numbers, - and _ in the name.");
+    }
+    Ok(())
+}
 
 /// Adds a remote and tries it out. One that doesn't work is taken out again.
 /// `config` is another rclone configuration file, for tests.
 pub fn add(service: &Service, name: &str, values: &[String], config: Option<&Path>, meter: &Meter) -> Result<()> {
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || name.starts_with('-') {
-        bail!("Use only letters, numbers, - and _ in the name.");
-    }
+    valid_name(name)?;
     for (f, v) in service.fields.iter().zip(values) {
         if f.needed && v.trim().is_empty() {
             bail!("Fill in: {}.", f.label);

@@ -178,7 +178,7 @@ pub fn make(inp: &Input, filter: &Filter) -> Plan {
             one_way(l, r, Side::Left, false)
         } else {
             match inp.profile.mode {
-                Mode::Backup => one_way(l, r, Side::Right, false),
+                Mode::Backup | Mode::Archive => one_way(l, r, Side::Right, false),
                 Mode::Mirror => one_way(l, r, Side::Right, true),
                 Mode::Sync => two_way(l, r, inp.state.get(path), inp.profile.conflict, no_mtime),
             }

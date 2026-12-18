@@ -1,8 +1,12 @@
 mod app;
+mod archive;
 mod compare;
+mod computers;
+mod conditions;
 mod filter;
 mod health;
 mod mail;
+mod mailbox;
 mod model;
 mod notify;
 mod plan;
@@ -11,6 +15,7 @@ mod remotes;
 mod run;
 mod schedule;
 mod script;
+mod snapshot;
 mod store;
 mod system_accent;
 mod theme;
@@ -33,6 +38,12 @@ Usage:
   twinhold run --all                run every profile, one after the other
   twinhold run --group <name>       run every profile in a group
   twinhold check <profile>          look for damaged files at the destination
+  twinhold export [<profile>...]    print profiles, without passwords, to import elsewhere
+  twinhold import <file>            add exported profiles, with their schedules turned off
+
+Options for import:
+  --keep-schedule   leave schedules and other automatic runs on
+  --replace         overwrite profiles with the same id
 
 Options for run:
   --force    go ahead even if unusually many files would be replaced or deleted
@@ -54,6 +65,9 @@ fn main() -> ExitCode {
             Ok(0)
         }
         ["list"] => Ok(list(&dirs)),
+        ["list", "--json"] => list_json(&dirs),
+        ["export", keys @ ..] => export(&dirs, keys),
+        ["import", rest @ ..] => import(&dirs, rest),
         ["preview", key] => preview(&dirs, key),
         ["check", key] => dirs.find(key).map(|p| {
             let r = run::check(&dirs, &p, &Progress::default());
@@ -96,6 +110,77 @@ fn list(dirs: &Dirs) -> u8 {
         eprintln!("Couldn't read {e}");
     }
     u8::from(!errors.is_empty())
+}
+
+/// For TwinHold on another computer, and for scripts.
+fn list_json(dirs: &Dirs) -> anyhow::Result<u8> {
+    let summary = |p: &Profile| computers::Summary {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        left: p.left.path.clone(),
+        right: p.right.path.clone(),
+        schedule: p.schedule.describe(),
+        running: run::is_running(dirs, &p.id),
+        last: run::last_report(dirs, &p.id).map(|r| computers::Last { started: r.started, status: r.status, summary: r.summary() }),
+    };
+    let (profiles, errors) = dirs.load();
+    errors.iter().for_each(|e| eprintln!("Couldn't read {e}"));
+    out(&serde_json::to_string(&profiles.iter().map(summary).collect::<Vec<_>>())?);
+    Ok(u8::from(!errors.is_empty()))
+}
+
+fn export(dirs: &Dirs, keys: &[&str]) -> anyhow::Result<u8> {
+    let chosen = if keys.is_empty() { dirs.load().0 } else { keys.iter().map(|k| dirs.find(k)).collect::<anyhow::Result<_>>()? };
+    out(&Dirs::export(&chosen)?);
+    Ok(0)
+}
+
+fn import(dirs: &Dirs, args: &[&str]) -> anyhow::Result<u8> {
+    let (flags, files): (Vec<&str>, Vec<&str>) = args.iter().partition(|a| a.starts_with("--"));
+    let (keep, replace) = (flags.contains(&"--keep-schedule"), flags.contains(&"--replace"));
+    let text = match files.as_slice() {
+        ["-"] => std::io::read_to_string(std::io::stdin())?,
+        [file] => std::fs::read_to_string(file)?,
+        _ => anyhow::bail!("{HELP}"),
+    };
+    for p in dirs.import(&text, keep, replace)? {
+        out(&format!("Added {} as {}", p.name, p.id));
+        schedule::apply(&p)?;
+    }
+    schedule::apply_watcher(&dirs.load().0)?;
+    Ok(0)
+}
+
+/// Waits until an automatic run may start. None if there's no longer a reason to.
+fn wait(dirs: &Dirs, p: &Profile) -> Option<Profile> {
+    let mut told = String::new();
+    loop {
+        // The profile may be changed or deleted in the meantime.
+        let now = dirs.load().0.into_iter().find(|x| x.id == p.id)?;
+        let Some(why) = conditions::waiting_for(&now) else {
+            return (told.is_empty() || watch::drives_there(&now)).then_some(now);
+        };
+        if told != why {
+            out(&format!("{}: waiting for {why}", p.name));
+            told = why;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(15));
+    }
+}
+
+/// Sleep or shutdown after automatic runs, unless another profile is still running.
+fn power(dirs: &Dirs, ran: &[Profile]) {
+    let Some(p) = ran.iter().rev().find(|p| p.power != model::Power::Nothing) else { return };
+    let verb = if p.power == model::Power::ShutDown { "shuts down" } else { "goes to sleep" };
+    notify::send(&p.name, &format!("The computer {verb} in a minute."), false);
+    std::thread::sleep(std::time::Duration::from_secs(60));
+    if let Some(other) = dirs.load().0.iter().find(|p| run::is_running(dirs, &p.id)) {
+        return out(&format!("Staying on, because {} is running.", other.name));
+    }
+    if let Err(e) = conditions::power(p.power) {
+        notify::send(&p.name, &format!("The computer stays on: {e:#}"), true);
+        eprintln!("The computer stays on: {e:#}");
+    }
 }
 
 fn preview(dirs: &Dirs, key: &str) -> anyhow::Result<u8> {
@@ -149,11 +234,15 @@ fn run_command(dirs: &Dirs, args: &[&str]) -> anyhow::Result<u8> {
         anyhow::bail!("There are no profiles to run.");
     }
     let mut worst = 0;
+    let mut ran = vec![];
+    let started = chrono::Local::now();
     for p in &chosen {
-        if opt.scheduled && !p.allowed_now() {
-            out(&format!("{}: outside its allowed hours, so it was left for later.", p.name));
-            continue;
-        }
+        let p = &if opt.scheduled {
+            let Some(p) = wait(dirs, p) else { continue };
+            p
+        } else {
+            p.clone()
+        };
         let r = run::run(dirs, p, opt, &Progress::default());
         print_report(p, &r);
         if opt.scheduled && !(opt.watched && r.message == run::BUSY) {
@@ -163,6 +252,12 @@ fn run_command(dirs: &Dirs, args: &[&str]) -> anyhow::Result<u8> {
             (1, _) | (_, 1) => 1,
             (a, b) => a.max(b),
         };
+        ran.push(p.clone());
+    }
+    if opt.scheduled && !opt.watched {
+        // Not after catching up at login, when someone has only just started using the computer.
+        ran.retain(|p| p.schedule.on_time(started));
+        power(dirs, &ran);
     }
     Ok(worst)
 }
