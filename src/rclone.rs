@@ -18,6 +18,10 @@ pub struct Rclone {
 
 impl Rclone {
     pub fn start() -> Result<Rclone> {
+        Rclone::start_with(None)
+    }
+
+    pub fn start_with(config: Option<&std::path::Path>) -> Result<Rclone> {
         static N: AtomicU32 = AtomicU32::new(0);
         let base = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
         let dir = base.join(format!("twinhold-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
@@ -31,6 +35,7 @@ impl Rclone {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log)
+            .args(config.map(|c| format!("--config={}", c.display())))
             .spawn();
         let child = match child {
             Ok(c) => c,

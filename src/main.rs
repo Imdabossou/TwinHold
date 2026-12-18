@@ -1,12 +1,16 @@
 mod app;
+mod compare;
 mod filter;
+mod health;
 mod mail;
 mod model;
 mod notify;
 mod plan;
 mod rclone;
+mod remotes;
 mod run;
 mod schedule;
+mod script;
 mod store;
 mod system_accent;
 mod theme;
@@ -146,6 +150,10 @@ fn run_command(dirs: &Dirs, args: &[&str]) -> anyhow::Result<u8> {
     }
     let mut worst = 0;
     for p in &chosen {
+        if opt.scheduled && !p.allowed_now() {
+            out(&format!("{}: outside its allowed hours, so it was left for later.", p.name));
+            continue;
+        }
         let r = run::run(dirs, p, opt, &Progress::default());
         print_report(p, &r);
         if opt.scheduled && !(opt.watched && r.message == run::BUSY) {

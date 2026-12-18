@@ -45,7 +45,7 @@ pub fn run(dirs: &Dirs) -> Result<()> {
     let mut all = HashMap::new();
     reload(dirs, &mut all, &tx);
     if mark_login() {
-        for w in all.values_mut().filter(|w| w.profile.on_login) {
+        for w in all.values_mut().filter(|w| w.profile.on_login && w.profile.allowed_now()) {
             start(w);
         }
     }
@@ -80,12 +80,13 @@ fn step(dirs: &Dirs, all: &mut HashMap<String, Watched>, tx: &Sender<Event>, rx:
         if appeared || w.retry && now {
             *w = Watched { run: w.run.take(), changed: w.changed, ..watch(w.profile.clone(), tx) };
         }
-        if appeared && w.profile.on_mount {
+        if appeared && w.profile.on_mount && w.profile.allowed_now() {
             start(w);
         }
         let quiet = Duration::from_secs(w.profile.change_delay.max(1).into());
         // Changes during a run wait for it to finish, then get a run of their own.
-        if w.run.is_none() && w.mounted && w.changed.is_some_and(|t| t.elapsed() >= quiet) {
+        // Outside the allowed hours, changes are remembered until they start again.
+        if w.run.is_none() && w.mounted && w.profile.allowed_now() && w.changed.is_some_and(|t| t.elapsed() >= quiet) {
             w.changed = None;
             start(w);
         }

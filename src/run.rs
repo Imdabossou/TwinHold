@@ -235,9 +235,11 @@ pub fn prepare(dirs: &Dirs, p: &Profile, restore: bool, pr: &Progress) -> Result
         });
         pr.meter.check()?;
     }
+    let printed = if restore { vec![] } else { crate::script::apply(&p.script, &mut made.items)? };
     let mut warnings: Vec<String> =
         left.warnings.iter().map(|w| format!("Left: {w}")).chain(right.warnings.iter().map(|w| format!("Right: {w}"))).collect();
     warnings.extend(made.notes);
+    warnings.extend(printed);
     if left.no_mtime || right.no_mtime {
         warnings.push("This remote doesn't store file dates, so a change that keeps a file's size won't be noticed.".into());
     }
@@ -500,6 +502,10 @@ fn execute(dirs: &Dirs, pre: Prepared, opt: Options, pr: &Progress, report: &mut
         check_mounted(loc)?;
     }
     report.warnings = pre.warnings.clone();
+    // An error, so it reaches the user however the run was started.
+    if !cfg!(test) {
+        report.errors.extend(crate::health::failing());
+    }
     report.conflicts = pre.items.iter().filter(|i| i.action == Action::Conflict).count();
     let sync = p.mode == Mode::Sync && !pre.restore;
     if sync && load_state(dirs, p)? != pre.state {

@@ -6,7 +6,7 @@ use crate::plan::{Action, Item, Side};
 use crate::run::{self, Options, Prepared, Progress, Report, Status, Version, size};
 use crate::store::{Entry, Kind};
 use crate::theme::{self, Tone, card, palette, tone};
-use crate::{rclone, schedule};
+use crate::{compare, rclone, remotes, schedule};
 use chrono::{Local, TimeZone};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, vec2};
 use egui_extras::{Column, TableBuilder};
@@ -64,6 +64,16 @@ enum Outcome {
     Versions(anyhow::Result<Vec<Version>>),
     Restored(anyhow::Result<()>, String),
     Mailed(anyhow::Result<()>),
+    Compared(String, anyhow::Result<Vec<compare::Row>>),
+    RemoteAdded(String, anyhow::Result<()>),
+}
+
+struct RemoteForm {
+    service: usize,
+    name: String,
+    values: Vec<String>,
+    error: String,
+    busy: bool,
 }
 
 struct MailForm {
@@ -85,6 +95,7 @@ type Picked = Arc<Mutex<Option<Option<PathBuf>>>>;
 
 struct Editor {
     profile: Profile,
+    add_remote: bool,
     password: String,
     again: String,
     has_password: bool,
@@ -120,6 +131,8 @@ pub struct App {
     open_report: usize,
     ask: Option<Ask>,
     mail: Option<MailForm>,
+    remote: Option<RemoteForm>,
+    compared: Option<(String, Vec<compare::Row>)>,
     message: (String, bool),
     remotes: Option<Vec<String>>,
     closing: bool,
@@ -153,6 +166,8 @@ impl App {
             open_report: 0,
             ask: None,
             mail: None,
+            remote: None,
+            compared: None,
             message: (String::new(), false),
             remotes: rclone::remotes(),
             closing: false,
@@ -297,6 +312,17 @@ impl App {
                 self.load_versions(ctx);
                 self.message = (format!("Restored {path}"), false);
             }
+            Outcome::Compared(path, Ok(rows)) => self.compared = Some((path, rows)),
+            Outcome::Compared(path, Err(e)) => self.message = (format!("{path}: {e:#}"), true),
+            Outcome::RemoteAdded(name, Ok(())) => {
+                self.remote = None;
+                self.remotes = rclone::remotes();
+                self.message = (format!("Added {name}. Choose it under Remotes."), false);
+            }
+            Outcome::RemoteAdded(_, Err(e)) => match &mut self.remote {
+                Some(f) => (f.error, f.busy) = (format!("{e:#}"), false),
+                None => self.message = (format!("{e:#}"), true),
+            },
             Outcome::Mailed(Ok(())) => self.message = ("The test email was sent.".into(), false),
             Outcome::Mailed(Err(e)) => self.message = (format!("The test email failed: {e:#}"), true),
             Outcome::Restored(Err(e), path) => self.message = (format!("Couldn't restore {path}: {e:#}"), true),
@@ -310,7 +336,15 @@ impl App {
     fn edit(&mut self, profile: Profile) {
         self.remotes = rclone::remotes();
         let has_password = !profile.id.is_empty() && self.dirs.password(&profile.id).is_some();
-        self.editor = Some(Editor { profile, password: String::new(), again: String::new(), has_password, error: String::new(), picking: None });
+        self.editor = Some(Editor {
+            profile,
+            add_remote: false,
+            password: String::new(),
+            again: String::new(),
+            has_password,
+            error: String::new(),
+            picking: None,
+        });
     }
 
     fn save_editor(&mut self) {
@@ -406,6 +440,8 @@ impl eframe::App for App {
         });
         self.dialogs(&ctx);
         self.mail_dialog(&ctx);
+        self.remote_dialog(&ctx);
+        self.compare_dialog(&ctx);
     }
 }
 
@@ -631,6 +667,7 @@ impl App {
         let needle = self.search.to_lowercase();
         let rows: Vec<usize> = (0..pre.items.len()).filter(|&i| needle.is_empty() || pre.items[i].path.to_lowercase().contains(&needle)).collect();
         let mut decide = None;
+        let mut look = None;
         let restore = pre.restore;
         TableBuilder::new(ui)
             .striped(true)
@@ -671,7 +708,14 @@ impl App {
                             None if i.is_dir() => format!("{}/", i.path),
                             None => i.path.clone(),
                         };
-                        ui.add(egui::Label::new(&name).truncate()).on_hover_text(&name);
+                        let file = !i.is_dir() && !i.clash() && i.action != Action::Move(Side::Right) && i.action != Action::Move(Side::Left);
+                        let label = ui.add_enabled(
+                            file || i.is_dir(),
+                            egui::Label::new(&name).truncate().sense(if file { Sense::click() } else { Sense::hover() }),
+                        );
+                        if label.on_hover_text(if file { format!("{name}\nClick to compare both sides") } else { name.clone() }).clicked() {
+                            look = Some(n);
+                        }
                     });
                     for e in [&i.left, &i.right] {
                         row.col(|ui| {
@@ -685,6 +729,14 @@ impl App {
             });
         if let Some((n, a)) = decide {
             set_action(&mut pre.items, n, a);
+        }
+        if let (Some(n), None) = (look, &self.job) {
+            let (i, left, right) = (pre.items[n].clone(), pre.stores.left.clone(), pre.stores.right.clone());
+            let ctx = ui.ctx().clone();
+            self.start(&ctx, &p.id, false, move |_| {
+                let rows = compare::files(&i.path, [(&left, i.left.as_ref()), (&right, i.right.as_ref())]);
+                Outcome::Compared(i.path, rows)
+            });
         }
     }
 
@@ -866,6 +918,9 @@ impl App {
             ui.label(RichText::new(if new { "New profile" } else { "Edit profile" }).size(22.0).strong());
             ui.add_space(6.0);
             form(ui, ed, self.remotes.as_deref());
+            if std::mem::take(&mut ed.add_remote) {
+                self.remote = Some(RemoteForm { service: 0, name: String::new(), values: vec![], error: String::new(), busy: false });
+            }
         });
         if save {
             self.save_editor();
@@ -873,6 +928,121 @@ impl App {
             self.editor = None;
         } else if delete {
             self.ask = Some(Ask::DeleteProfile);
+        }
+    }
+
+    fn compare_dialog(&mut self, ctx: &egui::Context) {
+        let Some((path, rows)) = &self.compared else { return };
+        let mut close = false;
+        let area = ctx.content_rect().size() - vec2(80.0, 90.0);
+        let response = egui::Modal::new(egui::Id::unique("compare")).show(ctx, |ui| {
+            ui.set_width(area.x);
+            let changed = rows.iter().filter(|r| !r.same).count();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(path).size(17.0).strong());
+                ui.label(RichText::new(format!("{changed} different lines")).weak());
+            });
+            let half = (area.x - 24.0) / 2.0;
+            ui.horizontal(|ui| {
+                for side in ["Left", "Right"] {
+                    ui.add_sized([half, 18.0], egui::Label::new(RichText::new(side).weak()));
+                }
+            });
+            let (old, new) = (tone(ui, Tone::Bad), tone(ui, Tone::Good));
+            let height = area.y - 100.0;
+            egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).auto_shrink([false, false]).show_rows(
+                ui,
+                18.0,
+                rows.len(),
+                |ui, range| {
+                    for r in &rows[range] {
+                        ui.horizontal(|ui| {
+                            for (line, colour) in [(&r.left, old), (&r.right, new)] {
+                                let (rect, _) = ui.allocate_exact_size(vec2(half, 18.0), Sense::hover());
+                                if !r.same {
+                                    ui.painter().rect_filled(rect, 2.0, colour.gamma_multiply(if line.is_some() { 0.18 } else { 0.05 }));
+                                }
+                                if let Some((n, text)) = line {
+                                    let paint = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                                    let font = egui::FontId::monospace(12.5);
+                                    let pal = palette(ui);
+                                    paint.text(rect.left_center() + vec2(38.0, 0.0), egui::Align2::RIGHT_CENTER, n, font.clone(), pal.weak);
+                                    paint.text(
+                                        rect.left_center() + vec2(48.0, 0.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        text.chars().take(400).collect::<String>(),
+                                        font,
+                                        pal.text,
+                                    );
+                                }
+                            }
+                        });
+                    }
+                },
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui.add(wide("Close")).clicked());
+        });
+        if close || response.should_close() {
+            self.compared = None;
+        }
+    }
+
+    fn remote_dialog(&mut self, ctx: &egui::Context) {
+        let Some(form) = &mut self.remote else { return };
+        let (mut add, mut cancel) = (false, false);
+        let idle = self.job.is_none();
+        let service = &remotes::SERVICES[form.service];
+        form.values.resize(service.fields.len(), String::new());
+        let response = egui::Modal::new(egui::Id::unique("remote")).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.label(RichText::new("Add a server or account").size(17.0).strong());
+            ui.add_space(6.0);
+            ui.add_enabled_ui(!form.busy, |ui| {
+                field(ui, "Service", |ui| {
+                    egui::ComboBox::from_id_salt("service").selected_text(service.label).width(300.0).height(340.0).show_ui(ui, |ui| {
+                        for (n, s) in remotes::SERVICES.iter().enumerate() {
+                            if ui.selectable_label(n == form.service, s.label).clicked() && n != form.service {
+                                form.service = n;
+                                form.values.clear();
+                            }
+                        }
+                    });
+                });
+                field(ui, "Name", |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut form.name).hint_text("What to call it, such as nas").desired_width(300.0))
+                });
+                // Always five rows, so the buttons stay where they are.
+                for n in 0..5 {
+                    match (service.fields.get(n), form.values.get_mut(n)) {
+                        (Some(f), Some(v)) => field(ui, f.label, |ui| {
+                            let hint = if f.needed { "" } else { "Optional" };
+                            ui.add(egui::TextEdit::singleline(v).password(f.secret).hint_text(hint).desired_width(300.0))
+                        }),
+                        _ if n == 0 => field(ui, "", |ui| ui.label("Your web browser opens, so you can sign in there.")),
+                        _ => field(ui, "", |ui| ui.label("")),
+                    }
+                }
+            });
+            let text = if form.busy { "Connecting…" } else { &form.error };
+            let colour = if form.busy { palette(ui).weak } else { tone(ui, Tone::Bad) };
+            ui.add_sized([ui.available_width(), 20.0], egui::Label::new(RichText::new(text).color(colour)).truncate()).on_hover_text(text);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                add = ui.add_enabled(idle && !form.busy, primary(ui, "Add", 100.0)).clicked();
+                cancel = ui.add(wide("Cancel")).clicked();
+            });
+        });
+        if add {
+            (form.busy, form.error) = (true, String::new());
+            let (service, name, values) = (form.service, form.name.trim().to_owned(), form.values.clone());
+            self.start(ctx, "New remote", true, move |pr| {
+                let done = remotes::add(&remotes::SERVICES[service], &name, &values, None, &pr.meter);
+                Outcome::RemoteAdded(name, done)
+            });
+        } else if cancel || response.should_close() && !form.busy {
+            if let (true, Some(job)) = (form.busy, &self.job) {
+                job.progress.meter.cancel.store(true, Ordering::Relaxed);
+            }
+            self.remote = None;
         }
     }
 
@@ -1005,6 +1175,7 @@ fn profile_row(ui: &mut egui::Ui, p: &Profile, selected: bool, status: &str, col
 fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>) {
     let p = &mut ed.profile;
     let picking = ed.picking.is_some();
+    let mut add_remote = false;
     let mut pick = None;
     section(ui, "What to do", |ui| {
         field(ui, "Name", |ui| ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(280.0)));
@@ -1030,12 +1201,15 @@ fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>) {
                     pick = Some((side, loc.local()));
                 }
                 let list = remotes.unwrap_or_default();
-                ui.add_enabled_ui(!list.is_empty(), |ui| {
+                ui.add_enabled_ui(remotes.is_some(), |ui| {
                     egui::ComboBox::from_id_salt(label).selected_text("Remotes").width(90.0).show_ui(ui, |ui| {
                         for r in list {
                             if ui.selectable_label(loc.path.starts_with(r.as_str()), r).clicked() {
                                 loc.path.clone_from(r);
                             }
+                        }
+                        if ui.selectable_label(false, "Add a server or account…").clicked() {
+                            add_remote = true;
                         }
                     });
                 });
@@ -1043,8 +1217,8 @@ fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>) {
         }
         let hint = match remotes {
             None => "Install rclone to use SFTP, cloud storage or encryption.",
-            Some([]) => "To use SFTP, S3, Google Drive and others, run \"rclone config\" in a terminal and add a remote.",
-            Some(_) => "Remotes come from rclone. Add more with \"rclone config\" in a terminal.",
+            Some([]) => "For SFTP, S3, Google Drive and others, add a server or account under Remotes.",
+            Some(_) => "Remotes are the servers and accounts set up in rclone. Type the folder after the colon.",
         };
         field(ui, "", |ui| ui.label(RichText::new(hint).weak()));
         field(ui, "Encryption", |ui| {
@@ -1076,6 +1250,12 @@ fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>) {
         field(ui, "", |ui| {
             ui.checkbox(&mut p.on_mount, "when its drive is connected");
             ui.checkbox(&mut p.on_login, "when I log in");
+        });
+        field(ui, "Allowed hours", |ui| {
+            ui.add(egui::DragValue::new(&mut p.from_hour).range(0..=23).custom_formatter(|n, _| format!("{n:02}:00")));
+            ui.label("to");
+            ui.add(egui::DragValue::new(&mut p.to_hour).range(0..=23).custom_formatter(|n, _| format!("{n:02}:00")));
+            ui.label(RichText::new(if p.from_hour == p.to_hour { "Any time" } else { "Automatic runs wait outside these hours" }).weak());
         });
         field(ui, "Email me", |ui| {
             egui::ComboBox::from_id_salt("email").selected_text(p.email.label()).width(220.0).show_ui(ui, |ui| {
@@ -1165,8 +1345,16 @@ fn form(ui: &mut egui::Ui, ed: &mut Editor, remotes: Option<&[String]>) {
     section(ui, "Extras", |ui| {
         field(ui, "Command before", |ui| ui.add(egui::TextEdit::singleline(&mut p.before).code_editor().desired_width(420.0)));
         field(ui, "Command after", |ui| ui.add(egui::TextEdit::singleline(&mut p.after).code_editor().desired_width(420.0)));
+        field(ui, "Script", |ui| {
+            let hint = "fn decide(file) {\n    if file.name.ends_with(\".iso\") { \"skip\" }\n}";
+            ui.add(egui::TextEdit::multiline(&mut p.script).code_editor().hint_text(hint).desired_rows(4).desired_width(420.0));
+        });
+        field(ui, "", |ui| {
+            ui.label(RichText::new("Decides file by file: return \"skip\", \"left\", \"right\", \"both\", or nothing to keep the plan.").weak())
+        });
         field(ui, "Notifications", |ui| ui.checkbox(&mut p.notify_success, "Also tell me when a scheduled run goes well"));
     });
+    ed.add_remote = add_remote;
     if let Some((side, at)) = pick {
         let slot = Arc::new(Mutex::new(None));
         ed.picking = Some((side, slot.clone()));

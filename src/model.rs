@@ -197,6 +197,11 @@ pub struct Profile {
     /// Move files at the destination that were moved or renamed at the source.
     pub detect_moves: bool,
     pub email: Email,
+    /// A Rhai script with a decide(file) function.
+    pub script: String,
+    /// Automatic runs only start between these hours. The same hour twice means any time.
+    pub from_hour: u8,
+    pub to_hour: u8,
 }
 
 impl Default for Profile {
@@ -231,6 +236,9 @@ impl Default for Profile {
             fast: false,
             detect_moves: true,
             email: Email::Never,
+            script: String::new(),
+            from_hour: 0,
+            to_hour: 0,
         }
     }
 }
@@ -255,6 +263,7 @@ impl Profile {
             bail!("Comparing file contents only works between two unencrypted folders on this computer.");
         }
         crate::filter::Filter::new(self)?;
+        crate::script::validate(&self.script)?;
         if let (Some(a), Some(b)) = (self.left.local(), self.right.local()) {
             let (a, b) = (real(&a), real(&b));
             if a == b {
@@ -267,6 +276,16 @@ impl Profile {
             bail!("Both sides are the same folder.");
         }
         Ok(())
+    }
+
+    pub fn allowed_now(&self) -> bool {
+        use chrono::Timelike;
+        self.allowed_at(chrono::Local::now().hour() as u8)
+    }
+
+    fn allowed_at(&self, hour: u8) -> bool {
+        let (from, to) = (self.from_hour, self.to_hour);
+        if from <= to { from == to || (from..to).contains(&hour) } else { hour >= from || hour < to }
     }
 
     /// Whether the background watcher has anything to do for this profile.
@@ -540,6 +559,13 @@ mod tests {
         p.right.path = "/elsewhere".into();
         d.save(&mut p).unwrap();
         assert_eq!(p.right.mount, None);
+    }
+
+    #[test]
+    fn allowed_hours_can_cross_midnight() {
+        let at = |from_hour, to_hour, h| Profile { from_hour, to_hour, ..Default::default() }.allowed_at(h);
+        assert!(at(0, 0, 13) && at(9, 17, 9) && at(9, 17, 16) && at(22, 6, 23) && at(22, 6, 5));
+        assert!(!at(9, 17, 17) && !at(9, 17, 3) && !at(22, 6, 6) && !at(22, 6, 12));
     }
 
     #[test]
