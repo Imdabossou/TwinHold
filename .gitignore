@@ -1,1 +1,5 @@
 target/
+
+# local tools and working files, not part of the project
+/test-kit/
+/release-builds/
