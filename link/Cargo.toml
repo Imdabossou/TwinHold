@@ -1,6 +1,6 @@
 [package]
 name = "twinhold-link"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Lets TwinHold reach chosen folders on this computer"
 license = "GPL-3.0-or-later"

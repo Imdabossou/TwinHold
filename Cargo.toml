@@ -4,7 +4,7 @@ exclude = ["vendor"]
 
 [package]
 name = "twinhold"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Backs up, mirrors and synchronises folders, with a preview before anything changes"
 license = "GPL-3.0-or-later"
