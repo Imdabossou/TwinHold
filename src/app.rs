@@ -412,8 +412,12 @@ impl App {
 
     fn find_places(&mut self) {
         self.remotes = rclone::remotes();
-        self.mailboxes = mailbox::load(&self.dirs).into_keys().map(|n| format!("{}{n}", mailbox::PREFIX)).collect();
-        self.devices = devices::load(&self.dirs).into_keys().map(|n| format!("{}{n}", devices::PREFIX)).collect();
+        let (mailboxes, devices) = (mailbox::load(&self.dirs), devices::load(&self.dirs));
+        if let Some(e) = mailboxes.as_ref().err().or(devices.as_ref().err()) {
+            self.message = (format!("{e:#}"), true);
+        }
+        self.mailboxes = mailboxes.unwrap_or_default().into_keys().map(|n| format!("{}{n}", mailbox::PREFIX)).collect();
+        self.devices = devices.unwrap_or_default().into_keys().map(|n| format!("{}{n}", devices::PREFIX)).collect();
         self.shared = devices::places(&self.dirs);
     }
 
@@ -642,14 +646,21 @@ impl App {
             ui.allocate_ui_with_layout(row, Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
                 egui::containers::menu::MenuButton::from_button(egui::Button::new("More…").min_size(row)).ui(ui, |ui| {
                     if ui.button("Email settings…").clicked() {
-                        self.mail = Some(MailForm { settings: mail::load(&self.dirs), password: String::new(), error: String::new() });
+                        let (settings, error) = match mail::load(&self.dirs) {
+                            Ok(s) => (s, String::new()),
+                            Err(e) => (mail::Settings::default(), format!("{e:#}. Saving replaces it")),
+                        };
+                        self.mail = Some(MailForm { settings, password: String::new(), error });
                     }
                     if ui.add_enabled(free, egui::Button::new("Servers and accounts…")).clicked() {
                         self.places = true;
                         self.find_places();
                     }
                     if ui.add_enabled(free, egui::Button::new("Other computers…")).clicked() {
-                        self.computers = Some(ComputersView { all: computers::load(&self.dirs), ..Default::default() });
+                        match computers::load(&self.dirs) {
+                            Ok(all) => self.computers = Some(ComputersView { all, ..Default::default() }),
+                            Err(e) => self.message = (format!("{e:#}"), true),
+                        }
                         self.ask_computers(&ctx);
                     }
                     if ui.add_enabled(free, egui::Button::new("Import profiles…")).clicked() {
@@ -1270,7 +1281,7 @@ impl App {
                             self.ask = Some(Ask::RemoveRemote(path.clone()));
                         }
                         ui.label(path);
-                        let uses = |p: &&Profile| [&p.left, &p.right].iter().any(|l| l.path.trim().starts_with(path.as_str()));
+                        let uses = |p: &&Profile| [&p.left, &p.right].iter().any(|l| belongs(&l.path, path));
                         let used: Vec<&str> = self.profiles.iter().filter(uses).map(|p| p.name.as_str()).collect();
                         if !used.is_empty() {
                             ui.add(egui::Label::new(RichText::new(format!("Used by {}", used.join(", "))).weak()).truncate());
@@ -2001,6 +2012,11 @@ fn set_action(items: &mut [Item], n: usize, action: Action) {
     }
 }
 
+/// Whether a profile's path is on this server, account, mailbox or device.
+fn belongs(path: &str, to: &str) -> bool {
+    path.trim().strip_prefix(to).is_some_and(|rest| to.ends_with(':') || rest.is_empty() || rest.starts_with('/'))
+}
+
 fn describe(e: Option<&Entry>) -> String {
     match e {
         None => "-".into(),
@@ -2042,6 +2058,12 @@ mod tests {
             why: "New",
             from: None,
         }
+    }
+
+    #[test]
+    fn tells_similar_names_apart() {
+        assert!(belongs("nas:backup", "nas:") && belongs("device:pc/Docs", "device:pc") && belongs("mailbox:work", "mailbox:work"));
+        assert!(!belongs("device:pc2/Docs", "device:pc") && !belongs("mailbox:work2", "mailbox:work"));
     }
 
     #[test]

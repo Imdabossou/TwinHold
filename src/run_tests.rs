@@ -874,3 +874,87 @@ fn a_device_that_is_off_fails_cleanly() {
     crate::devices::remove(&e.dirs, "dev-r").unwrap();
     assert!(e.run_with(Options::default()).message.contains("There's no device"));
 }
+
+#[test]
+fn check_remembers_files_it_could_not_read() {
+    let e = Env::new(Mode::Backup);
+    e.put("l/a", "good");
+    e.put("l/sub/b", "fine");
+    e.ok();
+    let check = || check(&e.dirs, &e.p, &Progress::default());
+    let mode = |p: &str, m| fs::set_permissions(e.at(p), fs::Permissions::from_mode(m)).unwrap();
+    assert_eq!(check().status, Status::Ok);
+    mode("r/a", 0);
+    mode("r/sub", 0);
+    if fs::read(e.at("r/a")).is_ok() {
+        return; // Root can read everything.
+    }
+    assert_eq!(check().errors.len(), 1);
+    mode("r/a", 0o644);
+    mode("r/sub", 0o755);
+    for (p, bad) in [("r/a", "b@d!"), ("r/sub/b", "f1ne")] {
+        let date = fs::metadata(e.at(p)).unwrap().modified().unwrap();
+        e.put(p, bad);
+        fs::File::options().write(true).open(e.at(p)).unwrap().set_modified(date).unwrap();
+    }
+    let r = check();
+    assert_eq!(r.errors.iter().filter(|m| m.contains("damaged")).count(), 2, "{r:?}");
+    fs::write(e.dirs.hashes("test"), "{oops").unwrap();
+    assert_eq!(check().status, Status::Failed);
+}
+
+#[test]
+fn hooks_can_leave_programs_running_and_be_stopped() {
+    let mut e = Env::new(Mode::Backup);
+    e.put("l/a", "x");
+    e.p.before = "sleep 20 & true".into();
+    let t = std::time::Instant::now();
+    e.ok();
+    e.p.before = "exec sleep 20".into();
+    let pr = Progress::default();
+    std::thread::scope(|s| {
+        let r = s.spawn(|| run(&e.dirs, &e.p, Options::default(), &pr));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        pr.meter.cancel.store(true, Ordering::Relaxed);
+        assert_eq!(r.join().unwrap().status, Status::Stopped);
+    });
+    assert!(t.elapsed().as_secs() < 10);
+    e.p.before = "echo why >&2; exit 3".into();
+    assert!(e.run_with(Options::default()).message.contains("why"));
+}
+
+#[test]
+fn long_names_still_fit_after_a_conflict() {
+    let name = format!("d/{}.txt", "ü".repeat(120));
+    let other = conflict_name(&name, "20261222-010203-456");
+    assert!(other.len() <= 255 + 2 && other.ends_with("ü (conflict 20261222-010203-456).txt"), "{other}");
+}
+
+#[test]
+fn files_replaced_by_a_restore_can_be_brought_back() {
+    let e = Env::new(Mode::Backup);
+    e.put("l/a", "backed up");
+    e.ok();
+    e.put("l/a", "newer work");
+    let pre = prepare(&e.dirs, &e.p, true, &Progress::default()).unwrap();
+    run_prepared(&e.dirs, pre, Options { force: true, ..Default::default() }, &Progress::default());
+    assert_eq!(e.get("l/a").as_deref(), Some("backed up"));
+    let v = e.versions();
+    assert_eq!((v.len(), v[0].side), (1, Side::Left));
+    restore_version(&e.dirs, &e.p, &v[0]).unwrap();
+    assert_eq!(e.get("l/a").as_deref(), Some("newer work"));
+}
+
+#[test]
+fn a_device_lost_on_the_way_ends_the_run() {
+    let mut e = Env::new(Mode::Backup);
+    let d = on_device(&mut e, Side::Right);
+    for n in 0..300 {
+        e.put(&format!("l/{n}"), "x");
+    }
+    let pre = prepare(&e.dirs, &e.p, false, &Progress::default()).unwrap();
+    drop(d);
+    let r = run_prepared(&e.dirs, pre, Options::default(), &Progress::default());
+    assert_eq!((r.status, r.copied), (Status::Problems, 0));
+    assert!(r.errors.len() < 20 && r.errors.last().unwrap().contains("left for the next run"), "{:?}", r.errors);
+}

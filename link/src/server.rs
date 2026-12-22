@@ -17,6 +17,9 @@ const MOST: usize = 128;
 const STRANGERS: usize = 16;
 const SIGN_IN: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(600);
+/// What fits in one message. A folder can hold a great many links, which are all left out.
+const MOST_BLOCKED: usize = 10_000;
+const MOST_WARNINGS: usize = 1000;
 
 type Stream = rustls::StreamOwned<rustls::ServerConnection, Tcp>;
 
@@ -61,11 +64,19 @@ impl Server {
         let shared = Arc::new(Shared { home: home.clone(), tls, print, stop: AtomicBool::new(false), all: zero(), strangers: zero() });
         let s = shared.clone();
         std::thread::Builder::new().name("link".into()).spawn(move || listen(&listener, &s))?;
-        // Being found on the network is a convenience, so it's fine if that port is taken.
-        if let Ok(udp) = UdpSocket::bind(("0.0.0.0", c.port)) {
-            let s = shared.clone();
-            std::thread::Builder::new().name("link-find".into()).spawn(move || answer_searches(&udp, &s, port))?;
-        }
+        let bind = move || UdpSocket::bind(("0.0.0.0", c.port)).ok();
+        let (s, mut udp) = (shared.clone(), bind());
+        std::thread::Builder::new().name("link-find".into()).spawn(move || {
+            // Being found on the network is a convenience, so it's fine if that port is taken. The
+            // window may still be letting go of it.
+            while udp.is_none() && !s.stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_secs(1));
+                udp = bind();
+            }
+            if let Some(udp) = udp {
+                answer_searches(&udp, &s, port);
+            }
+        })?;
         Ok(Server { shared, port })
     }
 }
@@ -73,7 +84,8 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        // Wakes the listener up, so the port is free straight away.
+        // Wakes the listeners up, so the port is free straight away.
+        let _ = UdpSocket::bind(("127.0.0.1", 0)).and_then(|u| u.send_to(b"", ("127.0.0.1", self.port)));
         let _ = TcpStream::connect_timeout(&([127, 0, 0, 1], self.port).into(), Duration::from_secs(1));
     }
 }
@@ -139,8 +151,11 @@ fn serve(s: &Shared, tcp: TcpStream) -> Result<()> {
             ensure!(knows(&config, &key), NOT_PAIRED);
             Ok(config)
         });
-        let done = allowed.and_then(|config| answer(&config, ask, &mut c));
-        if let Err(e) = done {
+        let config = match allowed {
+            Ok(c) => c,
+            Err(e) => return c.send(&Reply::Error { text: format!("{e:#}"), last: true }),
+        };
+        if let Err(e) = answer(&config, ask, &mut c) {
             // After anything but a deliberate answer, what follows on the wire is uncertain.
             let last = e.downcast_ref::<Drained>().is_some();
             c.send(&Reply::Error { text: format!("{e:#}"), last })?;
@@ -288,7 +303,17 @@ fn answer(config: &Config, ask: Ask, c: &mut Conn<Stream>) -> Result<()> {
             for part in all.chunks(1000) {
                 c.send(&Reply::Found { entries: part.to_vec() })?;
             }
-            Reply::Scanned { blocked: scan.blocked.into_iter().collect(), warnings: scan.warnings, stale: scan.stale, missing: scan.missing }
+            let (mut blocked, mut warnings): (Vec<String>, _) = (scan.blocked.into_iter().collect(), scan.warnings);
+            while blocked.len() > MOST_BLOCKED {
+                let paths = blocked.split_off(blocked.len() - 1000);
+                c.send(&Reply::Blocked { paths })?;
+            }
+            if warnings.len() > MOST_WARNINGS {
+                let more = warnings.len() - MOST_WARNINGS;
+                warnings.truncate(MOST_WARNINGS);
+                warnings.push(format!("and {more} more were left out for reasons like these"));
+            }
+            Reply::Scanned { blocked, warnings, stale: scan.stale, missing: scan.missing }
         }
         Ask::Top { root } => {
             let r = find(&root)?;
@@ -432,7 +457,8 @@ fn put(root: &Root, path: &str, old: Option<(String, u32)>, (mtime, mode): (i64,
         files::set_mode(&out, mode);
         files::set_date(&out, mtime).context("can't have its date set")?;
         if verify || cfg!(not(target_os = "linux")) {
-            out.sync_all()?;
+            // Can take minutes on a slow drive.
+            work(c, |_| Ok(out.sync_all()?))?;
         }
         if verify {
             ensure!(work(c, |m| files::hash_file(&to, m))? == sum, "doesn't match the original after copying");

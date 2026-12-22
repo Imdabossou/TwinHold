@@ -172,6 +172,10 @@ pub enum Reply {
     Found {
         entries: Vec<Listed>,
     },
+    /// More of what's in `Scanned`, when that would be too much for one message.
+    Blocked {
+        paths: Vec<String>,
+    },
     Scanned {
         blocked: Vec<String>,
         warnings: Vec<String>,

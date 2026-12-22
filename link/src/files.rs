@@ -308,6 +308,11 @@ pub fn make_dir(path: &Path, private: bool, parents: bool) -> std::io::Result<()
 
 /// Opens a file to read, but never through a link.
 pub fn open(path: &Path) -> std::io::Result<fs::File> {
+    // Windows has no safe way to say so while opening.
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(std::io::Error::other("it's a link"));
+    }
     let mut o = fs::OpenOptions::new();
     o.read(true);
     #[cfg(unix)]

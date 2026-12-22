@@ -33,5 +33,10 @@ Folder backup, mirror, two-way sync and archives for Linux. Rust, egui, rclone f
 - Size limits are judged on both sides together, or a file that grew past the limit would look deleted.
 - A shared folder that isn't there is an error, never "missing", or a mirror would see everything as deleted.
 - After a deliberate error (`Told`) a device connection is used again, so both sides must have read everything up to that point.
+- Anything slow on a device goes through `work` in `server.rs`, or the app hears nothing for a minute and hangs up.
+- `client::Lost` ends a run. Other errors only concern one file.
+- Settings files are read with `read_settings`: a damaged one is an error, never an empty one that then gets saved.
+- `notify` follows links unless told not to, and one can lead to the whole computer.
+- `vendor/` holds a changed copy of winit. See [vendor/README.md](vendor/README.md).
 - Windows can't rename a file over an open one, so close handles before replying.
 - Test the window with a throwaway `HOME`, and don't save schedules there: they go to the real systemd user session. `twinhold import` does so too.

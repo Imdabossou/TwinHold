@@ -1,6 +1,6 @@
 //! Email reports through the user's own mail server.
 
-use crate::model::{Dirs, write_private};
+use crate::model::{Dirs, read_settings, write_private};
 use anyhow::{Context, Result, bail};
 use lettre::message::{Mailbox, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
@@ -49,8 +49,8 @@ impl Default for Settings {
 /// Where the mail password is kept. `_` can't appear in a profile's id.
 const SECRET: &str = "_mail";
 
-pub fn load(dirs: &Dirs) -> Settings {
-    std::fs::read(dirs.config.join("mail.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+pub fn load(dirs: &Dirs) -> Result<Settings> {
+    read_settings(&dirs.config.join("mail.json"))
 }
 
 /// A password of None keeps the saved one.
@@ -63,7 +63,7 @@ pub fn save(dirs: &Dirs, s: &Settings, password: Option<&str>) -> Result<()> {
 }
 
 pub fn send(dirs: &Dirs, subject: &str, body: &str) -> Result<()> {
-    let s = load(dirs);
+    let s = load(dirs)?;
     if s.server.trim().is_empty() || s.to.trim().is_empty() {
         bail!("Email isn't set up yet. Fill in the mail server under Settings.");
     }

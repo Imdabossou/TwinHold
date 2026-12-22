@@ -13,8 +13,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use twinhold_link::client::Lost;
 use twinhold_link::files::{Filter, OWN_DIR, TMP_PREFIX};
 
 pub const BUSY: &str = "This profile is already running.";
@@ -399,7 +400,9 @@ fn archive(dirs: &Dirs, pre: &Prepared, pr: &Progress, report: &mut Report) -> R
     write_private(&dirs.archived(&p.id), format!("{}\n{name}", fingerprint(p, &pre.left)?).as_bytes())?;
     if p.versions {
         let all = archives(p, right)?;
-        for (n, (old, when)) in all.iter().rev().enumerate().skip(1) {
+        // The new one may not be the last by name, after the clock went back an hour.
+        let older = all.iter().rev().filter(|(old, _)| *old != name);
+        for (n, (old, when)) in (1..).zip(older) {
             let many = p.keep_versions > 0 && n >= p.keep_versions as usize;
             let aged = p.keep_days > 0 && Local::now() - *when > chrono::Duration::days(p.keep_days.into());
             if many || aged {
@@ -643,10 +646,25 @@ fn hook(p: &Profile, command: &str, after: Option<&Report>, pr: &Progress) -> Re
     if let Some(r) = after {
         c.env("TWINHOLD_STATUS", format!("{:?}", r.status).to_lowercase()).env("TWINHOLD_SUMMARY", r.summary());
     }
-    let out = c.stdin(std::process::Stdio::null()).output()?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("{} {}", out.status, err.trim().chars().take(500).collect::<String>());
+    // Not a pipe, because something the command leaves running would keep that open.
+    let said = crate::compare::Temp::new()?;
+    let log = said.0.join("file");
+    let quiet = std::process::Stdio::null;
+    let mut child = c.stdin(quiet()).stdout(quiet()).stderr(std::fs::File::create(&log)?).spawn()?;
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if let Err(e) = pr.meter.check() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    if !status.success() {
+        let err = std::fs::read(&log).unwrap_or_default();
+        bail!("{status} {}", String::from_utf8_lossy(&err).trim().chars().take(500).collect::<String>());
     }
     Ok(())
 }
@@ -714,6 +732,7 @@ fn execute(dirs: &Dirs, pre: Prepared, opt: Options, pr: &Progress, report: &mut
         pre: &pre,
         stamp: Local::now().format(STAMP).to_string(),
         pr,
+        lost: AtomicBool::new(false),
         done: Mutex::new(Done { state: vec![], copied: 0, bytes: 0, deleted: 0, moved: 0, errors: vec![], actions: vec![] }),
     };
     let (dirs_in, files): (Vec<&Item>, Vec<&Item>) = pre.items.iter().filter(work).partition(|i| i.is_dir());
@@ -729,10 +748,13 @@ fn execute(dirs: &Dirs, pre: Prepared, opt: Options, pr: &Progress, report: &mut
     for i in new_dirs.iter().rev() {
         job.dir_mode(i);
     }
-    let done = job.done.into_inner().unwrap();
+    let (lost, mut done) = (job.lost.into_inner(), job.done.into_inner().unwrap());
+    if lost {
+        done.errors.push("The device can't be reached any more, so the rest is left for the next run".into());
+    }
 
     pr.stage("Finishing");
-    for s in [&pre.stores.left, &pre.stores.right] {
+    for s in [&pre.stores.left, &pre.stores.right].into_iter().filter(|_| !lost) {
         if let Err(e) = s.flush() {
             report.errors.push(format!("The drive reported a problem while saving: {e}"));
         }
@@ -761,7 +783,7 @@ fn execute(dirs: &Dirs, pre: Prepared, opt: Options, pr: &Progress, report: &mut
     (report.copied, report.bytes, report.deleted, report.actions) = (done.copied, done.bytes, done.deleted, done.actions);
     report.moved = done.moved;
     report.errors.extend(done.errors);
-    if p.versions && !pr.meter.cancel.load(Ordering::Relaxed) {
+    if p.versions && !lost && !pr.meter.cancel.load(Ordering::Relaxed) {
         pr.stage("Tidying old versions");
         let changed = |s: Side| pre.items.iter().any(|i| i.loses() == Some(s));
         for side in [Side::Left, Side::Right] {
@@ -817,6 +839,8 @@ struct Job<'a> {
     pre: &'a Prepared,
     stamp: String,
     pr: &'a Progress,
+    /// A device has gone, so trying the other files would only take long.
+    lost: AtomicBool,
     done: Mutex<Done>,
 }
 
@@ -835,10 +859,13 @@ impl Job<'_> {
     }
 
     fn item(&self, i: &Item) {
-        if self.pr.meter.cancel.load(Ordering::Relaxed) {
+        if self.pr.meter.cancel.load(Ordering::Relaxed) || self.lost.load(Ordering::Relaxed) {
             return;
         }
         let result = self.act(i);
+        if result.as_ref().is_err_and(|e| e.downcast_ref::<Lost>().is_some()) {
+            self.lost.store(true, Ordering::Relaxed);
+        }
         self.pr.done.fetch_add(1, Ordering::Relaxed);
         if let Err(e) = result
             && !self.pr.meter.cancel.load(Ordering::Relaxed)
@@ -980,7 +1007,11 @@ fn conflict_name(path: &str, stamp: &str) -> String {
         _ => (name, String::new()),
     };
     let sep = if dir.is_empty() { "" } else { "/" };
-    format!("{dir}{sep}{stem} (conflict {stamp}){ext}")
+    let mark = format!(" (conflict {stamp})");
+    // Names can't be longer than 255 bytes.
+    let room = 255usize.saturating_sub(mark.len() + ext.len());
+    let end = (0..=stem.len().min(room)).rev().find(|n| stem.is_char_boundary(*n)).unwrap_or(0);
+    format!("{dir}{sep}{}{mark}{ext}", &stem[..end])
 }
 
 #[derive(Clone, Debug)]
@@ -1008,7 +1039,8 @@ pub fn versions(dirs: &Dirs, p: &Profile) -> Result<Vec<Version>> {
     let p = &p.expanded();
     let stores = Stores::open(dirs, p)?;
     let mut all = versions_on(&stores.right, Side::Right)?;
-    if p.mode == Mode::Sync {
+    // For anything but a sync, these are files that a restore replaced.
+    if !p.left.is_mailbox() {
         all.extend(versions_on(&stores.left, Side::Left)?);
     }
     all.sort_by(|a, b| b.stamp.cmp(&a.stamp).then_with(|| a.path.cmp(&b.path)));
@@ -1073,8 +1105,9 @@ pub fn check(dirs: &Dirs, p: &Profile, pr: &Progress) -> Report {
         }
         let path = dirs.hashes(&p.id);
         let old: BTreeMap<String, (u64, i64, String)> = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
-            Err(_) => BTreeMap::new(),
+            Ok(b) => serde_json::from_slice(&b).with_context(|| format!("{} is damaged. Delete it to start afresh", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(e).with_context(|| format!("Can't read {}", path.display())),
         };
         let files: Vec<(&String, &Entry)> = scan.entries.iter().filter(|(_, e)| e.kind == Kind::File).collect();
         pr.total.store(files.len(), Ordering::Relaxed);
@@ -1090,13 +1123,16 @@ pub fn check(dirs: &Dirs, p: &Profile, pr: &Progress) -> Report {
                 .collect()
         });
         pr.meter.check()?;
-        let (mut now, mut fresh) = (BTreeMap::new(), 0);
+        let mut fresh = 0;
+        let mut now: BTreeMap<_, _> = old.iter().filter(|(p, _)| within(p, &scan.blocked)).map(|(p, o)| (p.clone(), o.clone())).collect();
         report.warnings = scan.warnings;
         for (path, e, h) in hashed {
             let h = match h {
                 Ok(h) => h.to_hex().to_string(),
                 Err(err) => {
                     report.errors.push(format!("{path}: can't be read ({err:#})"));
+                    // Its checksum still counts once it can be read again.
+                    now.extend(old.get(&path).map(|o| (path, o.clone())));
                     continue;
                 }
             };

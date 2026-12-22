@@ -1,6 +1,6 @@
 //! Looks after the profiles on other computers, through the TwinHold installed there and SSH.
 
-use crate::model::{Dirs, write_private};
+use crate::model::{Dirs, read_settings, write_private};
 use crate::store::Meter;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -35,8 +35,8 @@ pub struct Last {
     pub summary: String,
 }
 
-pub fn load(dirs: &Dirs) -> Vec<Computer> {
-    std::fs::read(dirs.config.join("computers.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+pub fn load(dirs: &Dirs) -> Result<Vec<Computer>> {
+    read_settings(&dirs.config.join("computers.json"))
 }
 
 pub fn save(dirs: &Dirs, all: &[Computer]) -> Result<()> {

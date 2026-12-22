@@ -17,6 +17,22 @@ type Stream = rustls::StreamOwned<rustls::ClientConnection, Tcp>;
 const PATIENCE: Duration = Duration::from_secs(60);
 /// The device hangs up on connections that aren't used for longer than this.
 const FRESH: Duration = Duration::from_secs(120);
+/// The device may have restarted or slept if a connection wasn't used for longer than this.
+const DOUBTFUL: Duration = Duration::from_secs(2);
+/// After the device couldn't be reached, others waiting for it don't try again for this long.
+const GIVEN_UP: Duration = Duration::from_secs(30);
+
+/// Marks errors after which it's no use to go on with the next file.
+#[derive(Debug)]
+pub struct Lost;
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The device can't be reached any more")
+    }
+}
+
+impl std::error::Error for Lost {}
 
 fn open(address: &str, print: Option<Print>) -> Result<Conn<Stream>> {
     let fail = || format!("Couldn't connect to {address}");
@@ -99,6 +115,9 @@ pub struct Client {
     address: String,
     paired: Paired,
     idle: Mutex<Vec<(Instant, Conn<Stream>)>>,
+    /// Held while connecting, because the device only lets a few sign in at once. When it last
+    /// couldn't be reached.
+    failed: Mutex<Option<Instant>>,
     pub name: String,
     pub system: String,
     pub shares: Vec<Share>,
@@ -121,19 +140,14 @@ impl Client {
     pub fn connect(address: &str, paired: Paired) -> Result<Client> {
         let (c, r) = hello(address, &paired)?;
         let Reply::Welcome { name, system, shares, .. } = r else { bail!(ODD) };
-        Ok(Client { address: address.into(), paired, idle: Mutex::new(vec![(Instant::now(), c)]), name, system, shares })
+        Ok(Client { address: address.into(), paired, idle: Mutex::new(vec![(Instant::now(), c)]), failed: Mutex::default(), name, system, shares })
     }
 
     /// Runs one exchange on a connection of its own, and keeps that for the next if it still works.
     fn with<T>(&self, f: impl FnOnce(&mut Conn<Stream>) -> Result<T>) -> Result<T> {
-        let ready = {
-            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-            idle.retain(|(used, _)| used.elapsed() < FRESH);
-            idle.pop()
-        };
-        let mut c = match ready {
-            Some((_, c)) => c,
-            None => hello(&self.address, &self.paired)?.0,
+        let mut c = match self.ready() {
+            Some(c) => c,
+            None => self.sign_in()?,
         };
         let r = f(&mut c);
         // After "no, because", the connection is as good as before.
@@ -141,6 +155,49 @@ impl Client {
             self.idle.lock().unwrap_or_else(|e| e.into_inner()).push((Instant::now(), c));
         }
         r
+    }
+
+    /// A connection from before that still works.
+    fn ready(&self) -> Option<Conn<Stream>> {
+        let (used, mut c) = {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            idle.retain(|(used, _)| used.elapsed() < FRESH);
+            idle.pop()?
+        };
+        if used.elapsed() < DOUBTFUL {
+            return Some(c);
+        }
+        // It already knows who this is, and says so if it's still there.
+        c.0.sock.patience = Duration::from_secs(5);
+        let there = c.send(&Ask::Hello { version: VERSION, key: String::new() }).and_then(|()| c.reply(&mut || Ok(())));
+        c.0.sock.patience = PATIENCE;
+        if there.is_err_and(|e| e.downcast_ref::<Told>().is_some()) {
+            return Some(c);
+        }
+        // Whatever ended this one ended the others too.
+        self.idle.lock().unwrap_or_else(|e| e.into_inner()).retain(|(used, _)| used.elapsed() < DOUBTFUL);
+        None
+    }
+
+    /// Another connection. Tries for a moment, because the device may be starting again.
+    fn sign_in(&self) -> Result<Conn<Stream>> {
+        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(failed.is_none_or(|t| t.elapsed() > GIVEN_UP), Lost);
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match hello(&self.address, &self.paired) {
+                Ok((c, _)) => {
+                    *failed = None;
+                    return Ok(c);
+                }
+                Err(e) if tries < 3 && e.downcast_ref::<std::io::Error>().is_some() => std::thread::sleep(Duration::from_secs(2)),
+                Err(e) => {
+                    *failed = Some(Instant::now());
+                    return Err(e.context(Lost));
+                }
+            }
+        }
     }
 
     fn ask(&self, ask: &Ask, meter: &Meter) -> Result<Reply> {
@@ -180,7 +237,7 @@ impl Folder {
     pub fn scan(&self, filter: &Filter, meter: &Meter) -> Result<Scan> {
         self.device.with(|c| {
             c.send(&Ask::Scan { root: self.root.clone(), exclude: filter.exclude.clone() })?;
-            let mut entries = BTreeMap::new();
+            let (mut entries, mut left_out) = (BTreeMap::new(), std::collections::BTreeSet::new());
             loop {
                 match c.reply(&mut || meter.check())? {
                     Reply::Found { entries: some } => {
@@ -191,9 +248,11 @@ impl Folder {
                             entries.insert(path, Entry::from(e));
                         }
                     }
+                    Reply::Blocked { paths } => left_out.extend(paths),
                     Reply::Scanned { blocked, warnings, stale, missing } => {
                         stale.iter().try_for_each(|p| safe(p))?;
-                        return Ok(Scan { entries, blocked: blocked.into_iter().collect(), warnings, stale, missing, ..Scan::default() });
+                        left_out.extend(blocked);
+                        return Ok(Scan { entries, blocked: left_out, warnings, stale, missing, ..Scan::default() });
                     }
                     _ => bail!(ODD),
                 }

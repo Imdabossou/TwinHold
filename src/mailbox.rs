@@ -1,7 +1,7 @@
 //! Backs up mailboxes over IMAP or POP3. Every message becomes an .eml file, in folders like the mailbox's.
 //! The mailbox is only ever read.
 
-use crate::model::{Dirs, write_private};
+use crate::model::{Dirs, read_settings, write_private};
 use crate::store::{Entry, Kind, Meter, Scan};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -30,14 +30,14 @@ fn secret(name: &str) -> String {
     format!("_mailbox-{name}")
 }
 
-pub fn load(dirs: &Dirs) -> BTreeMap<String, Account> {
-    std::fs::read(dirs.config.join("mailboxes.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+pub fn load(dirs: &Dirs) -> Result<BTreeMap<String, Account>> {
+    read_settings(&dirs.config.join("mailboxes.json"))
 }
 
 /// Saves an account once signing in has worked. `values` are the fields of the mailbox services.
 pub fn add(dirs: &Dirs, name: &str, pop3: bool, values: &[String]) -> Result<()> {
     crate::remotes::valid_name(name)?;
-    let mut all = load(dirs);
+    let mut all = load(dirs)?;
     if all.contains_key(name) {
         bail!("There's already a mailbox called {name}.");
     }
@@ -60,7 +60,7 @@ fn save(dirs: &Dirs, all: &BTreeMap<String, Account>) -> Result<()> {
 
 /// Forgets an account and its password. The mailbox and its backups stay.
 pub fn remove(dirs: &Dirs, name: &str) -> Result<()> {
-    let mut all = load(dirs);
+    let mut all = load(dirs)?;
     all.remove(name).with_context(|| format!("There's no mailbox called {name}."))?;
     save(dirs, &all)?;
     dirs.forget_password(&secret(name))
@@ -89,12 +89,16 @@ impl Session {
 }
 
 /// POP3 only has one list of messages. Nothing is deleted, because DELE is never sent.
-struct Pop(std::io::BufReader<Box<dyn Stream>>);
+struct Pop {
+    stream: std::io::BufReader<Box<dyn Stream>>,
+    /// An answer broke off, so what comes next could be the rest of that one.
+    lost: bool,
+}
 
 impl Pop {
     fn new(stream: Box<dyn Stream>, a: &Account, password: &str) -> Result<Pop> {
         ensure!(!a.user.contains(['\r', '\n']) && !password.contains(['\r', '\n']), "The user name or password has a line break in it.");
-        let mut p = Pop(std::io::BufReader::new(stream));
+        let mut p = Pop { stream: std::io::BufReader::new(stream), lost: false };
         p.answer()?;
         p.ask(&format!("USER {}", a.user)).and_then(|_| p.ask(&format!("PASS {password}"))).context(SIGN_IN)?;
         Ok(p)
@@ -102,9 +106,12 @@ impl Pop {
 
     fn line(&mut self) -> Result<Vec<u8>> {
         let mut line = vec![];
-        // Nobody sends lines this long on purpose.
-        let n = (&mut self.0).take(16 << 20).read_until(b'\n', &mut line)?;
-        ensure!(n > 0 && line.ends_with(b"\n"), "The connection to the mail server broke off");
+        if !self.lost {
+            // Nobody sends lines this long on purpose.
+            let read = (&mut self.stream).take(16 << 20).read_until(b'\n', &mut line);
+            self.lost = read.is_err() || !line.ends_with(b"\n");
+        }
+        ensure!(!self.lost, "The connection to the mail server broke off");
         Ok(line)
     }
 
@@ -117,7 +124,7 @@ impl Pop {
     }
 
     fn ask(&mut self, command: &str) -> Result<String> {
-        let to = self.0.get_mut();
+        let to = self.stream.get_mut();
         to.write_all(format!("{command}\r\n").as_bytes())?;
         to.flush()?;
         self.answer()
@@ -197,7 +204,7 @@ pub struct Mail {
 impl Mail {
     pub fn open(dirs: &Dirs, path: &str) -> Result<Mail> {
         let name = path.trim().strip_prefix(PREFIX).unwrap_or_default().trim_matches('/');
-        let all = load(dirs);
+        let all = load(dirs)?;
         let a = all.get(name).with_context(|| format!("There's no mailbox called \"{name}\". Add it under Remotes."))?;
         let password = dirs.password(&secret(name)).context("The mailbox's password isn't saved. Add the mailbox again.")?;
         Ok(Mail { session: Mutex::new(connect(a, &password)?), found: Mutex::default() })
@@ -410,6 +417,36 @@ pub mod tests {
     fn dates_come_from_the_header_only() {
         assert_eq!(sent(b"To: x\r\ndate: Wed, 17 Jul 2024 02:44:25 +0200 (CEST)\r\n\r\nhi"), Some(1_721_177_065_000_000_000));
         assert_eq!(sent(b"To: x\r\n\r\nDate: Wed, 17 Jul 2024 02:44:25 +0200\r\n"), None);
+    }
+
+    /// Gives its pieces one by one. An empty one is a connection that stalls for too long.
+    struct Script(Vec<&'static str>);
+    impl Read for Script {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.remove(0) {
+                "" => Err(std::io::ErrorKind::WouldBlock.into()),
+                s => {
+                    b[..s.len()].copy_from_slice(s.as_bytes());
+                    Ok(s.len())
+                }
+            }
+        }
+    }
+    impl Write for Script {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_rest_of_one_message_is_never_taken_for_another() {
+        let script = Script(vec!["+OK\r\nhalf\r\n", "", "+OK but still the first\r\n.\r\n"]);
+        let mut p = Pop { stream: std::io::BufReader::new(Box::new(script)), lost: false };
+        assert!(p.body("RETR 1").is_err());
+        assert!(p.body("RETR 2").is_err());
     }
 
     /// The same over POP3.

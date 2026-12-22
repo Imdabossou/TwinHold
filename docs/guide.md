@@ -36,7 +36,7 @@ Folders that can't be read are left alone on both sides and listed as warnings.
 
 Files that get replaced or deleted move to a `.twinhold` folder on the same side. By default the last 10 versions of each file are kept.
 
-- **One file:** open **Old versions**, choose **Load list**, then **Restore**. For a backup or mirror it goes back to the source. The file it replaces is kept too.
+- **One file:** open **Old versions**, choose **Load list**, then **Restore**. For a backup or mirror it goes back to the source. The file it replaces is kept too, and shows up in the same list with the side it was on.
 - **Everything:** choose **Restore everything**, check the preview, then **Restore**. Nothing in the source is deleted.
 
 If you turn old versions off, replaced and deleted files are gone for good.
@@ -108,7 +108,7 @@ A missed daily or weekly run happens at the next login. You get a notification w
 
 ## Commands before and after
 
-They run in `sh`. If the one before fails, nothing is copied. The one after always runs, and can read `TWINHOLD_STATUS` (`ok`, `problems`, `stopped` or `failed`), `TWINHOLD_SUMMARY`, `TWINHOLD_PROFILE`, `TWINHOLD_LEFT` and `TWINHOLD_RIGHT`. Preview doesn't run either of them.
+They run in `sh`. If the one before fails, nothing is copied. The one after always runs, and can read `TWINHOLD_STATUS` (`ok`, `problems`, `stopped` or `failed`), `TWINHOLD_SUMMARY`, `TWINHOLD_PROFILE`, `TWINHOLD_LEFT` and `TWINHOLD_RIGHT`. Preview doesn't run either of them. Stopping a run also stops the command before. A command may leave something running in the background, such as `ssh -fN`.
 
 ## Scripts
 

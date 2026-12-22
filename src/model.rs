@@ -628,6 +628,16 @@ impl Dirs {
     }
 }
 
+/// Reads a settings file. One that can't be read is an error, never an empty one that would then be
+/// saved over it.
+pub fn read_settings<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).with_context(|| format!("{} is damaged. Repair or delete it", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e).with_context(|| format!("Can't read {}", path.display())),
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }

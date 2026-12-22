@@ -326,18 +326,108 @@ fn closing_frees_the_port() {
             Ok(())
         })
         .unwrap();
-    let spare = Home(r.path("spare"));
-    spare
-        .update(|c| {
-            c.port = 0;
-            Ok(())
-        })
-        .unwrap();
-    r.server = Server::start(&spare).unwrap();
+    r.server = Server::start(&spare(&r)).unwrap();
     assert!(f.stat("a").is_err(), "open connections end too");
     let start = std::time::Instant::now();
     while Server::start(&r.home).is_err() {
         assert!(start.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn a_restarted_device_is_reached_again() {
+    let mut r = Rig::new();
+    let f = r.folder("Docs");
+    f.mkdir("a", false).unwrap();
+    let port = r.server.port;
+    r.home
+        .update(|c| {
+            c.port = port;
+            Ok(())
+        })
+        .unwrap();
+    r.server = Server::start(&spare(&r)).unwrap();
+    let start = std::time::Instant::now();
+    r.server = loop {
+        match Server::start(&r.home) {
+            Ok(s) => break s,
+            Err(e) => assert!(start.elapsed() < Duration::from_secs(5), "{e:#}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    std::thread::sleep(Duration::from_millis(2100));
+    assert!(f.stat("a").unwrap().is_some());
+}
+
+/// A device that shares nothing, on any free port.
+fn spare(r: &Rig) -> Home {
+    let h = Home(r.path("spare"));
+    h.update(|c| {
+        c.port = 0;
+        Ok(())
+    })
+    .unwrap();
+    h
+}
+
+#[test]
+fn a_device_that_is_gone_is_given_up_quickly() {
+    let r = Rig::new();
+    let f = r.folder("Docs");
+    let Rig { t: _t, server, .. } = r;
+    drop(server);
+    let lost = |e: anyhow::Error| e.downcast_ref::<twinhold_link::client::Lost>().is_some();
+    while !lost(f.stat("a").unwrap_err()) {}
+    let start = std::time::Instant::now();
+    assert!((0..1000).all(|_| lost(f.stat("a").unwrap_err())));
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_great_many_links_are_all_reported() {
+    let r = Rig::new();
+    for n in 0..12_345 {
+        std::os::unix::fs::symlink("nowhere", r.path(&format!("Docs/{n}"))).unwrap();
+    }
+    let s = r.folder("Docs").scan(&Filter::new("").unwrap(), &Meter::default()).unwrap();
+    assert_eq!((s.blocked.len(), s.warnings.len()), (12_345, 1001));
+    assert!(s.warnings[1000].contains("11345 more"));
+}
+
+#[test]
+fn searching_works_once_the_port_is_free() {
+    let t = tempfile::tempdir().unwrap();
+    let home = Home(t.path().into());
+    // As when the window hands over to the background service.
+    let held = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    home.update(|c| {
+        c.port = port;
+        Ok(())
+    })
+    .unwrap();
+    let _server = Server::start(&home).unwrap();
+    drop(held);
+    let start = std::time::Instant::now();
+    while search(port, Duration::from_millis(300)).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(8));
+    }
+}
+
+#[test]
+fn links_are_never_opened() {
+    let t = tempfile::tempdir().unwrap();
+    let (file, link) = (t.path().join("file"), t.path().join("link"));
+    fs::write(&file, "x").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    // Not every account may make links there.
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_file(&file, &link).is_err() {
+        return;
+    }
+    assert!(twinhold_link::files::open(&file).is_ok());
+    assert!(twinhold_link::files::open(&link).is_err());
 }

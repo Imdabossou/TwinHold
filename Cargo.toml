@@ -1,5 +1,6 @@
 [workspace]
 members = ["link"]
+exclude = ["vendor"]
 
 [package]
 name = "twinhold"
@@ -36,6 +37,10 @@ zip = { version = "9.10.0", default-features = false, features = ["deflate", "ae
 
 [dev-dependencies]
 tempfile = "3"
+
+# See vendor/README.md.
+[patch.crates-io]
+winit = { path = "vendor/winit" }
 
 [lints.rust]
 unsafe_code = "forbid"
